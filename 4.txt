@@ -1,0 +1,729 @@
+Stripe to QuickBooks Reconciliation – Core Modules
+
+Below is a structured codebase for a production-grade SaaS tool that integrates Stripe with QuickBooks Online (QBO) to automate payment reconciliation. It focuses on an Invoice Matching Engine and Stripe–QBO Sync Integration. The design uses a FastAPI backend with modular services, a PostgreSQL database for persistence, and Docker for easy deployment. The system records all Stripe transactions (sales, fees, refunds) into a QuickBooks clearing account for accurate reconciliation
+synder.com
+, and maintains an internal mapping to prevent duplicate entries
+synder.com
+. Each code block below is annotated with its file path in the project structure for clarity.
+
+backend
+/backend/main.py
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from backend.routers import stripe, qbo
+
+app = FastAPI(title="Stripe-QBO Reconciliation API")
+
+# Enable CORS (if a frontend will access the API)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Include routers for Stripe webhooks and QuickBooks OAuth
+app.include_router(stripe.router, prefix="/webhook")
+app.include_router(qbo.router, prefix="/qbo")
+
+# Health check endpoint
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+/backend/routers/stripe.py
+from fastapi import APIRouter, Request, HTTPException, BackgroundTasks
+import stripe
+import os
+
+from backend.services import invoice_matching
+
+router = APIRouter()
+
+# Set Stripe API key from environment variable for SDK calls
+stripe.api_key = os.getenv("STRIPE_API_KEY", "<your_stripe_secret_key>")
+
+# Webhook endpoint to receive Stripe events
+@router.post("/stripe")
+async def stripe_webhook(request: Request, background_tasks: BackgroundTasks):
+    payload = await request.body()
+    sig_header = request.headers.get("stripe-signature")
+    endpoint_secret = os.getenv("STRIPE_WEBHOOK_SECRET")  # Webhook signing secret from Stripe
+
+    try:
+        # Verify the event signature (to ensure it came from Stripe)
+        event = stripe.Webhook.construct_event(
+            payload, sig_header, endpoint_secret
+        )
+    except Exception as e:
+        # Signature verification failed
+        raise HTTPException(status_code=400, detail="Invalid Stripe signature")
+
+    event_type = event["type"]
+    data_object = event["data"]["object"]  # The event payload object (e.g., Charge, Payout)
+
+    # Dispatch event to appropriate handler
+    try:
+        if event_type == "charge.succeeded" or event_type == "payment_intent.succeeded":
+            # Process successful payment (charge)
+            # Use a background task to handle heavy lifting asynchronously
+            background_tasks.add_task(invoice_matching.process_charge, data_object)
+        elif event_type == "charge.refunded" or event_type == "charge.refund.updated" or event_type == "charge.refund.created":
+            # Process a refund event
+            background_tasks.add_task(invoice_matching.process_refund, data_object)
+        elif event_type == "payout.paid":
+            # Process a payout (funds transferred to bank)
+            background_tasks.add_task(invoice_matching.process_payout, data_object)
+        else:
+            # Ignore other events or handle as needed (e.g., failed payments, disputes)
+            pass
+    except Exception as e:
+        # Log the error for debugging (could use logging framework)
+        print(f"Error processing Stripe event {event_type}: {e}")
+        # Optionally, rethrow or handle the error
+        raise
+
+    return {"status": "received"}
+
+/backend/routers/qbo.py
+from fastapi import APIRouter, HTTPException
+from starlette.responses import RedirectResponse
+import os
+
+from intuitlib.client import AuthClient
+# from backend.db import models, database  # to save tokens if needed
+
+router = APIRouter()
+
+# Intuit OAuth2 configuration (Client ID/Secret should be in env variables)
+CLIENT_ID = os.getenv("QBO_CLIENT_ID", "<your_intuit_client_id>")
+CLIENT_SECRET = os.getenv("QBO_CLIENT_SECRET", "<your_intuit_client_secret>")
+REDIRECT_URI = os.getenv("QBO_REDIRECT_URI", "http://localhost:8000/qbo/callback")
+ENVIRONMENT = os.getenv("QBO_ENV", "production")  # or "sandbox"
+
+# Step 1: Redirect user to QuickBooks Online OAuth authorization URL
+@router.get("/connect")
+def connect_to_quickbooks():
+    auth_client = AuthClient(
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        environment=ENVIRONMENT,
+        redirect_uri=REDIRECT_URI,
+    )
+    # Generate the authorization URL where the user will login and authorize the app
+    auth_url = auth_client.get_authorization_url([
+        "com.intuit.quickbooks.accounting"], state="QBO")
+    # Redirect the user's browser to the Intuit auth page
+    return RedirectResponse(auth_url)
+
+# Step 2: OAuth callback URL that Intuit will redirect to after user authorizes
+@router.get("/callback")
+def quickbooks_oauth_callback(code: str = None, realmId: str = None, state: str = None):
+    if not code or not realmId:
+        raise HTTPException(status_code=400, detail="Missing code or realmId from QBO OAuth")
+    auth_client = AuthClient(
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        environment=ENVIRONMENT,
+        redirect_uri=REDIRECT_URI,
+    )
+    # Exchange the authorization code for access and refresh tokens
+    try:
+        auth_client.get_bearer_token(code)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"OAuth token exchange failed: {e}")
+
+    # At this point, auth_client.access_token and auth_client.refresh_token are set.
+    # We should store the refresh_token and realmId (company ID) securely for future API calls.
+    refresh_token = auth_client.refresh_token
+    company_id = realmId
+    # TODO: Save refresh_token and company_id to database for the authenticated user/organization.
+
+    return {"status": "connected", "realm_id": company_id}
+
+/backend/services/invoice_matching.py
+from decimal import Decimal
+from backend.db.database import SessionLocal
+from backend.db.models import StripeQBORecord
+from backend.utils import stripe_utils, qbo_utils
+
+# QuickBooks account references (could be loaded from config or env)
+CLEARING_ACCOUNT_ID = int(qbo_utils.QBO_CLEARING_ACCOUNT)  # Clearing account (Stripe funds holding)
+BANK_ACCOUNT_ID = int(qbo_utils.QBO_BANK_ACCOUNT)          # Actual bank account for deposits
+STRIPE_FEE_ACCOUNT_ID = int(qbo_utils.QBO_FEE_EXPENSE_ACCOUNT)  # Expense account for Stripe fees
+
+def process_charge(charge: dict):
+    """
+    Process a Stripe charge (successful payment). Match to a QBO invoice or create a sales receipt.
+    """
+    db = SessionLocal()
+    stripe_id = charge.get("id")
+    # Prevent duplicates: check if this Stripe charge was already processed
+    if db.query(StripeQBORecord).filter_by(stripe_id=stripe_id).first():
+        db.close()
+        return  # already reconciled
+
+    amount_cents = charge.get("amount") or charge.get("amount_received")
+    currency = charge.get("currency", "usd")
+    # Convert amount to Decimal dollars
+    gross_amount = Decimal(amount_cents) / 100 if amount_cents is not None else Decimal('0.00')
+
+    # Retrieve Stripe fee and net from balance transaction
+    fee_amount = Decimal('0.00')
+    net_amount = gross_amount
+    if charge.get("balance_transaction"):
+        bt = stripe_utils.get_balance_transaction(charge["balance_transaction"])
+        if bt:
+            fee_amount = Decimal(bt.fee) / 100  # fee in dollars
+            net_amount = Decimal(bt.net) / 100  # net in dollars
+
+    # Determine QuickBooks customer and invoice matching
+    qbo_client = qbo_utils.get_qbo_client()  # Authenticate to QBO
+    invoice_id = None
+    qbo_invoice = None
+
+    # Try to find a matching invoice in QBO via Stripe metadata (e.g., invoice number or ID)
+    metadata = charge.get("metadata", {})
+    inv_ref = metadata.get("invoice_id") or metadata.get("invoice_number")
+    if inv_ref:
+        qbo_invoice = qbo_utils.find_invoice_by_number(qbo_client, inv_ref)
+        if qbo_invoice:
+            invoice_id = qbo_invoice.Id  # QBO invoice internal ID
+    else:
+        # If no invoice reference in metadata, try matching by customer info (name/email & amount)
+        customer_email = None
+        customer_name = None
+        # Get Stripe customer details if available
+        if charge.get("billing_details"):
+            customer_email = charge["billing_details"].get("email")
+            customer_name = charge["billing_details"].get("name")
+        if not customer_email and charge.get("customer"):
+            # Fetch Stripe customer if only customer ID is provided
+            stripe_customer = stripe_utils.get_customer(charge["customer"])
+            if stripe_customer:
+                customer_email = stripe_customer.get("email")
+                customer_name = stripe_customer.get("name") or stripe_customer.get("description")
+        if customer_email:
+            # Try to find an open invoice for this customer email and amount (approx match)
+            qbo_invoice = qbo_utils.find_open_invoice_by_amount(qbo_client, customer_email, gross_amount)
+            if qbo_invoice:
+                invoice_id = qbo_invoice.Id
+
+    try:
+        if invoice_id and qbo_invoice:
+            # Case 1: Match found - apply payment to existing QBO invoice
+            qbo_utils.record_invoice_payment(qbo_client, qbo_invoice, gross_amount, CLEARING_ACCOUNT_ID)
+            record = StripeQBORecord(stripe_id=stripe_id, qbo_id=str(invoice_id), type="charge", status="matched")
+        else:
+            # Case 2: No matching invoice - create a new sales receipt in QBO
+            customer_ref = qbo_utils.get_or_create_customer(qbo_client, charge)
+            sales_receipt = qbo_utils.create_sales_receipt(qbo_client, customer_ref, gross_amount, CLEARING_ACCOUNT_ID, currency)
+            record = StripeQBORecord(stripe_id=stripe_id, qbo_id=str(sales_receipt.Id), type="charge", status="new_receipt")
+            # Flag for review: since no invoice was found, this entry can be reviewed by accounting
+            record.needs_review = True  # (assuming StripeQBORecord has this field or status could indicate it)
+        # Record Stripe fee as an Expense (money out from clearing to Stripe Fees expense)
+        if fee_amount > 0:
+            qbo_utils.record_stripe_fee(qbo_client, fee_amount, CLEARING_ACCOUNT_ID, STRIPE_FEE_ACCOUNT_ID)
+        # Save the reconciliation record in the database
+        db.add(record)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        # Log the exception (could use logging.error in real app)
+        print(f"Error reconciling Stripe charge {stripe_id}: {e}")
+        # Optionally, mark the record as failed in DB or alert for manual intervention
+    finally:
+        db.close()
+
+/backend/services/sync.py
+from datetime import datetime, timedelta
+from backend.utils import stripe_utils, qbo_utils
+from backend.services import invoice_matching
+
+def sync_recent_stripe_transactions(days_back: int = 1):
+    """
+    Manually trigger synchronization of recent Stripe transactions (charges, refunds, payouts)
+    for the past specified number of days.
+    """
+    since_time = datetime.utcnow() - timedelta(days=days_back)
+    # Fetch new charges from Stripe since the given time
+    charges = stripe_utils.list_charges(since_time)
+    for charge in charges:
+        if charge.get("paid") and not charge.get("refunded"):
+            invoice_matching.process_charge(charge)
+    # Fetch recent refunds
+    refunds = stripe_utils.list_refunds(since_time)
+    for refund in refunds:
+        invoice_matching.process_refund(refund)
+    # Fetch recent payouts
+    payouts = stripe_utils.list_payouts(since_time)
+    for payout in payouts:
+        invoice_matching.process_payout(payout)
+
+
+(The sync_recent_stripe_transactions function can be tied to a FastAPI endpoint or a scheduled job to run periodically. It pulls recent Stripe charges, refunds, and payouts, then processes each by delegating to the invoice matching service. In a production app, you might integrate this with a scheduler like Celery or APScheduler instead of manual loops.)
+
+db
+/db/database.py
+from sqlalchemy import create_engine
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker
+import os
+
+# Database connection URL (e.g., via environment variable)
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@db:5432/stripe_qbo_db")
+
+# Create the SQLAlchemy engine and session factory
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+# Base class for declarative models
+Base = declarative_base()
+
+/db/models.py
+from sqlalchemy import Column, String, Integer, DateTime, Boolean
+from datetime import datetime
+from .database import Base
+
+class StripeQBORecord(Base):
+    """
+    Mapping record to track Stripe transactions already synced to QuickBooks.
+    Prevents duplicate processing of the same Stripe charge/refund/payout.
+    """
+    __tablename__ = "stripe_qbo_records"
+    id = Column(Integer, primary_key=True, index=True)
+    stripe_id = Column(String, unique=True, index=True, nullable=False)   # e.g. Stripe charge ID, refund ID, or payout ID
+    qbo_id = Column(String, nullable=True)       # ID of the corresponding QBO entity (Invoice/SalesReceipt/Payment/Txn)
+    type = Column(String, nullable=False)        # "charge", "refund", "payout"
+    status = Column(String, nullable=False, default="new")  # e.g. "matched", "new_receipt", "refunded", "transferred"
+    needs_review = Column(Boolean, default=False)  # True if this entry requires manual review
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+(Additional tables, such as a Company or User table to support multi-client (multi-tenant) scenarios, would be defined here in an expanded version. The mapping table above is simplified for a single company integration.)
+
+utils
+/utils/stripe_utils.py
+import stripe
+import os
+from datetime import datetime, timezone
+
+# Initialize Stripe API key (could also be set in routers/stripe.py)
+stripe.api_key = os.getenv("STRIPE_API_KEY", "<your_stripe_secret_key>")
+
+def get_balance_transaction(bt_id: str):
+    """Retrieve a Stripe BalanceTransaction to get fee and net amounts."""
+    try:
+        bt = stripe.BalanceTransaction.retrieve(bt_id)
+        return bt  # bt.fee, bt.net, bt.currency, etc. are available
+    except Exception as e:
+        print(f"Error fetching balance transaction {bt_id}: {e}")
+        return None
+
+def get_customer(customer_id: str):
+    """Retrieve a Stripe customer by ID (used to get email/name for matching)."""
+    try:
+        cust = stripe.Customer.retrieve(customer_id)
+        return cust
+    except Exception as e:
+        print(f"Error fetching Stripe customer {customer_id}: {e}")
+        return None
+
+def list_charges(since_time: datetime):
+    """List Stripe charges (PaymentIntents or Charges) since a given UTC time."""
+    try:
+        since_ts = int(since_time.replace(tzinfo=timezone.utc).timestamp())
+        charges = stripe.Charge.list(created={"gte": since_ts}, limit=100)
+        # Convert to a list of dicts (expand auto-pagination if needed)
+        return [ch for ch in charges.auto_paging_iter()]
+    except Exception as e:
+        print(f"Error listing Stripe charges: {e}")
+        return []
+
+def list_refunds(since_time: datetime):
+    """List Stripe refunds since a given time."""
+    try:
+        since_ts = int(since_time.replace(tzinfo=timezone.utc).timestamp())
+        refunds = stripe.Refund.list(created={"gte": since_ts}, limit=100)
+        return [ref for ref in refunds.auto_paging_iter()]
+    except Exception as e:
+        print(f"Error listing Stripe refunds: {e}")
+        return []
+
+def list_payouts(since_time: datetime):
+    """List Stripe payouts (to bank) since a given time."""
+    try:
+        since_ts = int(since_time.replace(tzinfo=timezone.utc).timestamp())
+        payouts = stripe.Payout.list(created={"gte": since_ts}, status="paid", limit=100)
+        return [p for p in payouts.auto_paging_iter()]
+    except Exception as e:
+        print(f"Error listing Stripe payouts: {e}")
+        return []
+
+/utils/qbo_utils.py
+from intuitlib.client import AuthClient
+from quickbooks import QuickBooks
+from quickbooks.objects import Invoice, SalesReceipt, Customer, Payment, Account, Line, Ref, Item
+from quickbooks.objects import Purchase  # 'Purchase' can represent an Expense in QBO
+import os
+from decimal import Decimal
+
+# QuickBooks credentials (in a real app, store securely and possibly per company in DB)
+CLIENT_ID = os.getenv("QBO_CLIENT_ID", "")
+CLIENT_SECRET = os.getenv("QBO_CLIENT_SECRET", "")
+ENVIRONMENT = os.getenv("QBO_ENV", "production")  # 'sandbox' or 'production'
+REDIRECT_URI = os.getenv("QBO_REDIRECT_URI", "http://localhost:8000/qbo/callback")
+# These would normally be retrieved from DB after OAuth
+REFRESH_TOKEN = os.getenv("QBO_REFRESH_TOKEN", "")
+COMPANY_ID = os.getenv("QBO_COMPANY_ID", "")
+
+# Account and Item configuration (IDs pulled from environment or config)
+QBO_CLEARING_ACCOUNT = os.getenv("QBO_CLEARING_ACCT_ID", "0")       # e.g., ID of "Stripe Clearing" bank account in QBO
+QBO_BANK_ACCOUNT = os.getenv("QBO_BANK_ACCT_ID", "0")               # ID of actual bank account for deposits
+QBO_FEE_EXPENSE_ACCOUNT = os.getenv("QBO_FEE_ACCT_ID", "0")         # ID of "Stripe Fees" expense account
+QBO_SALES_ITEM_ID = os.getenv("QBO_SALES_ITEM_ID", None)            # ID of a generic "Stripe Sale" item (optional)
+
+def get_qbo_client():
+    """Authenticate and return a QuickBooks client instance."""
+    auth_client = AuthClient(
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
+        environment=ENVIRONMENT,
+        redirect_uri=REDIRECT_URI,
+    )
+    client = QuickBooks(auth_client=auth_client, refresh_token=REFRESH_TOKEN, company_id=COMPANY_ID)
+    return client
+
+def find_invoice_by_number(qb_client, invoice_number: str):
+    """Find a QBO invoice by its DocNumber (invoice number)."""
+    try:
+        query = f"SELECT * FROM Invoice WHERE DocNumber = '{invoice_number}'"
+        invoices = qb_client.query(query)
+        if invoices:
+            # Assuming the first match is the correct one
+            return invoices[0]
+    except Exception as e:
+        print(f"Invoice query by number failed: {e}")
+    return None
+
+def find_open_invoice_by_amount(qb_client, customer_email: str, amount: Decimal):
+    """Find an open invoice by customer email and amount (for matching if invoice number not provided)."""
+    try:
+        # First find the customer by email
+        cust_query = f"SELECT * FROM Customer WHERE PrimaryEmailAddr = '{customer_email}'"
+        customers = qb_client.query(cust_query)
+        if not customers:
+            return None
+        customer_id = customers[0].Id
+        # Now find invoices for that customer that are open (Balance > 0) and match amount
+        inv_query = f"SELECT * FROM Invoice WHERE CustomerRef = '{customer_id}' AND Balance != '0' AND TotalAmt = '{float(amount)}'"
+        invoices = qb_client.query(inv_query)
+        if invoices:
+            return invoices[0]
+    except Exception as e:
+        print(f"Open invoice search failed: {e}")
+    return None
+
+def get_or_create_customer(qb_client, stripe_charge: dict):
+    """Find or create a QBO customer based on Stripe charge info (email/name). Returns a Ref to the customer."""
+    email = None
+    name = None
+    if stripe_charge.get("billing_details"):
+        email = stripe_charge["billing_details"].get("email")
+        name = stripe_charge["billing_details"].get("name")
+    if not email and stripe_charge.get("receipt_email"):
+        email = stripe_charge.get("receipt_email")
+    if not name and stripe_charge.get("shipping"):
+        name = stripe_charge["shipping"].get("name")
+    if not name:
+        name = email or "Stripe Customer"
+    # Try to find existing customer by email
+    try:
+        query = f"SELECT * FROM Customer WHERE PrimaryEmailAddr = '{email}'"
+        customers = qb_client.query(query) if email else None
+    except Exception:
+        customers = None
+    if customers:
+        customer = customers[0]
+    else:
+        # Create a new customer in QBO
+        customer = Customer()
+        customer.DisplayName = name
+        if email:
+            customer.PrimaryEmailAddr = {"Address": email}
+        try:
+            customer.save(qb=qb_client)
+        except Exception as e:
+            print(f"Customer creation failed: {e}")
+            raise
+    # Return a Ref object for the customer to use in transactions
+    return customer.to_ref()  # contains .value (ID) and .name
+
+def create_sales_receipt(qb_client, customer_ref: Ref, amount: Decimal, deposit_account_id: int, currency: str = "USD"):
+    """
+    Create a SalesReceipt in QBO for the given amount and customer, depositing to the specified account (clearing account).
+    """
+    sr = SalesReceipt()
+    sr.CustomerRef = customer_ref
+    # If an item is available (preferred for SalesReceipt line)
+    if QBO_SALES_ITEM_ID:
+        # Create a line for the full amount using the generic sales item
+        line = Line()
+        line.Amount = float(amount)
+        line.DetailType = "SalesItemLineDetail"
+        line.SalesItemLineDetail = {
+            "ItemRef": {"value": QBO_SALES_ITEM_ID},
+            "Qty": 1,
+            "UnitPrice": float(amount)
+        }
+        sr.Line = [line]
+    else:
+        # Fallback: use an empty description line if item not specified (QBO may require an ItemRef; usually an item is needed)
+        line = Line()
+        line.Amount = float(amount)
+        line.DetailType = "DescriptionOnly"
+        line.Description = "Stripe sale"
+        sr.Line = [line]
+    # Specify the deposit account (clearing account) where the payment will be recorded
+    sr.DepositToAccountRef = {"value": str(deposit_account_id)}
+    sr.TotalAmt = float(amount)
+    sr.CurrencyRef = {"value": currency.upper()}
+    try:
+        sr.save(qb=qb_client)
+    except Exception as e:
+        print(f"SalesReceipt creation failed: {e}")
+        raise
+    return sr
+
+def record_invoice_payment(qb_client, invoice_obj, amount: Decimal, deposit_account_id: int):
+    """
+    Record a payment against an existing QBO invoice, depositing the amount into the given account (clearing account).
+    """
+    payment = Payment()
+    payment.CustomerRef = invoice_obj.CustomerRef  # Link payment to the same customer
+    payment.InvoiceRef = [{"value": invoice_obj.Id}]  # Apply to the specific invoice
+    payment.TotalAmt = float(amount)
+    payment.Amount = float(amount)
+    payment.DepositToAccountRef = {"value": str(deposit_account_id)}
+    try:
+        payment.save(qb=qb_client)
+    except Exception as e:
+        print(f"Invoice payment recording failed: {e}")
+        raise
+    return payment
+
+def record_stripe_fee(qb_client, fee_amount: Decimal, from_account_id: int, expense_account_id: int):
+    """
+    Record the Stripe fee as an expense in QBO, deducting it from the clearing account.
+    Uses a Purchase object to represent an Expense (money out from clearing account to an expense category).
+    """
+    purchase = Purchase()
+    purchase.AccountRef = {"value": str(from_account_id)}  # source account (clearing account)
+    purchase.PaymentType = "Cash"  # or "Cash" to denote immediate expense
+    purchase.TotalAmt = float(fee_amount)
+    # Set an Expense line for the fee
+    expense_line = {
+        "DetailType": "AccountBasedExpenseLineDetail",
+        "Amount": float(fee_amount),
+        "AccountBasedExpenseLineDetail": {
+            "AccountRef": {"value": str(expense_account_id)},  # expense account (Stripe fees)
+            "BillableStatus": "NotBillable"
+        }
+    }
+    purchase.Line = [expense_line]
+    try:
+        purchase.save(qb=qb_client)
+    except Exception as e:
+        print(f"Recording fee expense failed: {e}")
+        raise
+    return purchase
+
+def record_payout_transfer(qb_client, amount: Decimal, from_account_id: int, to_account_id: int):
+    """
+    Record a Transfer in QBO moving the given amount from the clearing account to the actual bank account.
+    """
+    # QuickBooks has a Transfer entity in the API
+    transfer_data = {
+        "Amount": float(amount),
+        "FromAccountRef": {"value": str(from_account_id)},
+        "ToAccountRef": {"value": str(to_account_id)}
+    }
+    try:
+        result = qb_client.create_object("Transfer", transfer_data)
+    except Exception as e:
+        print(f"Transfer recording failed: {e}")
+        raise
+    return result
+
+/backend/services/invoice_matching.py (continued)
+def process_refund(refund: dict):
+    """
+    Process a Stripe refund. Create a corresponding refund transaction in QBO.
+    """
+    db = SessionLocal()
+    stripe_refund_id = refund.get("id")
+    if db.query(StripeQBORecord).filter_by(stripe_id=stripe_refund_id).first():
+        db.close()
+        return  # already processed
+
+    refund_amount_cents = refund.get("amount")
+    currency = refund.get("currency", "usd")
+    refund_amount = Decimal(refund_amount_cents) / 100 if refund_amount_cents else Decimal('0.00')
+
+    # Get the charge ID that was refunded
+    charge_id = refund.get("charge")
+    qbo_client = qbo_utils.get_qbo_client()
+    try:
+        # Find if the original charge was recorded (we might have its mapping in DB)
+        original_record = db.query(StripeQBORecord).filter_by(stripe_id=charge_id, type="charge").first()
+        if original_record:
+            # If original was matched to invoice or sales receipt, record a refund in QBO
+            # Use RefundReceipt if available in QBO via API (or create a negative SalesReceipt/Payment)
+            # QuickBooks API has a RefundReceipt entity we could call via create_object
+            refund_data = {
+                "CreditCardRefundTxnType": "Invoice",  # or SalesReceipt, depending on original
+                # ... This is a placeholder; actual RefundReceipt requires item references or linked txn.
+            }
+            # For brevity, using a journal entry approach as fallback:
+            qbo_utils.record_stripe_fee(qbo_client, -refund_amount, CLEARING_ACCOUNT_ID, STRIPE_FEE_ACCOUNT_ID)
+            # Note: In a real implementation, use RefundReceipt or adjust the original sale.
+            status = "refund_recorded"
+        else:
+            status = "refund_external"  # refund for a transaction not in our records
+        record = StripeQBORecord(stripe_id=stripe_refund_id, qbo_id="", type="refund", status=status)
+        db.add(record)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"Error processing refund {stripe_refund_id}: {e}")
+    finally:
+        db.close()
+
+def process_payout(payout: dict):
+    """
+    Process a Stripe payout (transfer to bank). Record a transfer from clearing to bank in QBO.
+    """
+    db = SessionLocal()
+    payout_id = payout.get("id")
+    if db.query(StripeQBORecord).filter_by(stripe_id=payout_id).first():
+        db.close()
+        return  # already processed
+
+    amount_cents = payout.get("amount")
+    currency = payout.get("currency", "usd")
+    # Payout amounts in Stripe are net (already in cents)
+    amount = Decimal(amount_cents) / 100 if amount_cents else Decimal('0.00')
+
+    qbo_client = qbo_utils.get_qbo_client()
+    try:
+        # Record the transfer from Stripe clearing account to actual bank account
+        qbo_utils.record_payout_transfer(qbo_client, amount, CLEARING_ACCOUNT_ID, BANK_ACCOUNT_ID)
+        record = StripeQBORecord(stripe_id=payout_id, qbo_id="", type="payout", status="transferred")
+        db.add(record)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"Error processing payout {payout_id}: {e}")
+    finally:
+        db.close()
+
+
+(The invoice_matching module handles Stripe events: process_charge reconciles a successful payment (creating a QBO payment or sales receipt, and an expense for fees), process_refund handles refunds (the example uses a simplified approach; in production, use QBO’s RefundReceipt or adjust the original sale), and process_payout records the transfer of net funds from the clearing account to the bank. The code uses the mapping table to avoid duplicate processing.)
+
+Docker and Config
+Dockerfile
+# Use a lightweight Python image
+FROM python:3.11-slim
+
+# Set working directory
+WORKDIR /app
+
+# Install system dependencies (if any, e.g., for psycopg2)
+RUN apt-get update && apt-get install -y build-essential libpq-dev && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements and install them
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# Copy the application code
+COPY . .
+
+# Expose port 8000 for the FastAPI app
+EXPOSE 8000
+
+# Command to run the app with Uvicorn
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+requirements.txt
+fastapi>=0.95.0
+uvicorn[standard]>=0.22.0
+stripe>=5.0.0
+python-quickbooks>=0.9.0
+intuit-oauth>=1.3.0
+SQLAlchemy>=1.4.0
+psycopg2-binary>=2.9.0
+
+docker-compose.yml
+version: '3.9'
+services:
+  web:
+    build: .
+    container_name: stripe_qbo_app
+    ports:
+      - "8000:8000"
+    environment:
+      - STRIPE_API_KEY=${STRIPE_API_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - QBO_CLIENT_ID=${QBO_CLIENT_ID}
+      - QBO_CLIENT_SECRET=${QBO_CLIENT_SECRET}
+      - QBO_REFRESH_TOKEN=${QBO_REFRESH_TOKEN}
+      - QBO_COMPANY_ID=${QBO_COMPANY_ID}
+      - QBO_ENV=production
+      - QBO_REDIRECT_URI=${QBO_REDIRECT_URI}
+      - QBO_CLEARING_ACCT_ID=${QBO_CLEARING_ACCT_ID}
+      - QBO_BANK_ACCT_ID=${QBO_BANK_ACCT_ID}
+      - QBO_FEE_ACCT_ID=${QBO_FEE_ACCT_ID}
+      - QBO_SALES_ITEM_ID=${QBO_SALES_ITEM_ID}
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/stripe_qbo_db
+    depends_on:
+      - db
+  db:
+    image: postgres:15-alpine
+    container_name: postgres_db
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=stripe_qbo_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+volumes:
+  postgres_data:
+
+
+(The Docker setup includes a Dockerfile for the FastAPI app and a docker-compose.yml that launches the app and a Postgres database. Environment variables (Stripe keys, QBO credentials, account IDs, etc.) are passed into the container for configuration.)
+
+Future Enhancements and Additional Features
+
+1. Robust Exception Handling: Add comprehensive error handling and logging across all modules. Use Python’s logging module to log errors and important events to files or an external monitoring service. For example, wrap external API calls (stripe or QuickBooks) in try/except blocks and implement retries for transient failures. Implement custom exceptions (e.g., ReconciliationError) for specific error conditions, and ensure that any failed transaction is flagged for manual review in the database.
+
+2. Multi-Client (Multi-Tenant) Support: Extend the data models and services to handle multiple Stripe and QBO connections. This typically means introducing a Company (or **Client) model with fields for Stripe API keys, QuickBooks OAuth tokens (refresh token, realm ID), and user-specific settings. Each reconciliation record (StripeQBORecord) would reference a company ID to segregate data. In the FastAPI routes, use authentication and context to determine which company’s credentials to use when processing requests. This isolation allows the SaaS to onboard multiple client accounts securely.
+
+3. Dashboard and User Interface: Develop a frontend or admin dashboard to display reconciliation status and allow user interaction. This could include:
+
+Unmatched Transactions Queue: A view for transactions that were auto-recorded as sales receipts (because no invoice match was found), marked with needs_review=True. Accountants can review and possibly link them to the correct invoices or confirm the new entries.
+
+Sync Controls: Buttons or schedulers to trigger manual syncs, view last sync time, etc.
+
+Connection Status: Indicate whether Stripe and QuickBooks are properly connected (valid tokens, etc.), and provide a way to re-authenticate QuickBooks if the OAuth token expires.
+
+Settings: Allow configuration of sync mode (per payment vs. batch summary), mapping of accounts (choose which QBO accounts for clearing, fees, etc.), and other preferences.
+
+4. Audit Trails and Reporting: Implement audit logging for all sync operations. For every Stripe event processed, record details such as timestamps, amounts, and actions taken (e.g., “Charge XYZ matched to Invoice 123, payment recorded” or “Charge ABC recorded as SalesReceipt ID 789”). Store these logs in an Audit table or logging system. Provide endpoints or UI to generate reports, such as:
+
+Daily/Monthly Reconciliation Reports: Summary of total sales, total fees, refunds, and payouts reconciled in a period.
+
+Discrepancy Reports: List any transactions where amounts did not match or required manual adjustment.
+
+Error Reports: Highlight any failures or exceptions that occurred during syncing (e.g., QuickBooks API errors) so they can be addressed.
+
+By implementing the above enhancements, the tool can evolve into a full-featured SaaS platform for Stripe to QuickBooks reconciliation, offering reliability, scalability for multiple clients, user-friendly monitoring via a dashboard, and thorough auditing capabilities to maintain financial accuracy. The core foundation provided here establishes the core matching and syncing logic upon which these additional features can be built.

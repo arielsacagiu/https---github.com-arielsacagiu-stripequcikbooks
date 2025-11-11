@@ -1,0 +1,96 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:13
+    container_name: stripe_qb_db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: stripe_qb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build: 
+      context: backend
+      dockerfile: Dockerfile
+    container_name: stripe_qb_backend
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://postgres:postgres@db:5432/stripe_qb
+      - SECRET_KEY=supersecretjwtkey
+      - REDIS_URL=redis://redis:6379/0
+      - STRIPE_API_KEY=${STRIPE_API_KEY}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET}
+      - QBO_CLIENT_ID=${QBO_CLIENT_ID}
+      - QBO_CLIENT_SECRET=${QBO_CLIENT_SECRET}
+      - QBO_REDIRECT_URI=http://localhost:8000/qbo/callback
+      - QBO_ENV=sandbox
+      - BACKEND_URL=http://localhost:8000
+      - FRONTEND_URL=http://localhost:5173
+    volumes:
+      - ./backend/app:/app/app
+    command: >
+      sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  redis:
+    image: redis:7-alpine
+    container_name: stripe_qb_redis
+    ports:
+      - "6379:6379"
+
+  worker:
+    build:
+      context: backend
+      dockerfile: Dockerfile
+    container_name: stripe_qb_worker
+    depends_on:
+      redis:
+        condition: service_started
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://postgres:postgres@db:5432/stripe_qb
+      - REDIS_URL=redis://redis:6379/0
+      - STRIPE_API_KEY=${STRIPE_API_KEY}
+      - QBO_CLIENT_ID=${QBO_CLIENT_ID}
+      - QBO_CLIENT_SECRET=${QBO_CLIENT_SECRET}
+      - QBO_REDIRECT_URI=http://localhost:8000/qbo/callback
+      - QBO_ENV=sandbox
+    volumes:
+      - ./backend/app:/app/app
+    command: >
+      sh -c 'rq worker -u ${REDIS_URL:-redis://redis:6379/0} default'
+
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: pgadmin4
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@admin.com
+      PGADMIN_DEFAULT_PASSWORD: admin
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+    ports:
+      - "5050:80"
+    depends_on:
+      - db
+
+volumes:
+  postgres_data:

@@ -1,0 +1,10 @@
+[entryPoints]
+  [entryPoints.web]
+    address = ":80"
+
+[providers]
+  [providers.docker]
+    exposedByDefault = false
+
+[api]
+  dashboard = true

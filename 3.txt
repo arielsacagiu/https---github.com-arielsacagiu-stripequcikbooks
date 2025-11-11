@@ -1,0 +1,3345 @@
+Stripe to QuickBooks Reconciliation SaaS Codebase
+Backend
+backend/main.py
+"""
+Main FastAPI application setup and configuration.
+Includes CORS, database session management, and router registration.
+"""
+import os
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from . import config, models
+from .auth import router as auth_router
+from .integration import router as integration_router
+from .sync import router as sync_router
+
+# Database setup
+engine = create_engine(config.DATABASE_URL)
+SessionLocal = sessionmaker(bind=engine, autoflush=False)
+
+# Create database tables on startup (development use; in production, use migrations)
+models.Base.metadata.create_all(bind=engine)
+
+# Initialize FastAPI app
+app = FastAPI(title="Stripe-QBO Sync API")
+
+# Enable CORS for frontend domain
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[config.FRONTEND_URL, "http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Dependency to provide a DB session (for use with FastAPI Depends)
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# Include application routes
+app.include_router(auth_router)
+app.include_router(integration_router)
+app.include_router(sync_router)
+
+# Run app via Uvicorn if executed directly (for local testing)
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+backend/config.py
+"""
+Configuration settings for environment variables and API credentials.
+"""
+import os
+
+# Database connection URL
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/postgres")
+
+# Application secret (for JWT signing)
+SECRET_KEY = os.getenv("SECRET_KEY", "supersecretjwtkey")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours token validity
+
+# Stripe OAuth application credentials
+STRIPE_CLIENT_ID = os.getenv("STRIPE_CLIENT_ID")
+STRIPE_CLIENT_SECRET = os.getenv("STRIPE_CLIENT_SECRET")
+
+# QuickBooks OAuth application credentials
+QBO_CLIENT_ID = os.getenv("QUICKBOOKS_CLIENT_ID")
+QBO_CLIENT_SECRET = os.getenv("QUICKBOOKS_CLIENT_SECRET")
+
+# OAuth redirect URLs (should be registered in the Stripe/Intuit dev settings)
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+STRIPE_REDIRECT_URI = f"{BACKEND_URL}/integrations/stripe/callback"
+QBO_REDIRECT_URI = f"{BACKEND_URL}/integrations/quickbooks/callback"
+
+# Frontend URL (for redirecting after OAuth)
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+
+backend/models.py
+"""
+SQLAlchemy ORM models defining database schema for users, organizations, integrations, sync jobs, and logs.
+"""
+from datetime import datetime
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy.orm import declarative_base, relationship
+
+Base = declarative_base()
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), unique=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    users = relationship("User", back_populates="organization")
+    stripe_account = relationship("StripeAccount", uselist=False, back_populates="organization")
+    quickbooks_account = relationship("QuickBooksAccount", uselist=False, back_populates="organization")
+    settings = relationship("Setting", uselist=False, back_populates="organization")
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    email = Column(String(100), unique=True, index=True, nullable=False)
+    password_hash = Column(String(128), nullable=False)
+    role = Column(String(20), nullable=False, default="user")
+    org_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    organization = relationship("Organization", back_populates="users")
+
+class StripeAccount(Base):
+    __tablename__ = "stripe_accounts"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), unique=True)
+    stripe_account_id = Column(String(50), unique=True, nullable=False)  # Stripe account ID (acct_xxx)
+    access_token = Column(Text, nullable=False)       # Stripe API access token for the connected account
+    refresh_token = Column(Text, nullable=True)       # Stripe refresh token (if provided by OAuth)
+    last_sync_time = Column(DateTime, nullable=True)  # Timestamp of last successful sync for this account
+
+    organization = relationship("Organization", back_populates="stripe_account")
+
+class QuickBooksAccount(Base):
+    __tablename__ = "quickbooks_accounts"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), unique=True)
+    realm_id = Column(String(20), unique=True, nullable=False)  # QuickBooks Company ID
+    access_token = Column(Text, nullable=False)
+    refresh_token = Column(Text, nullable=False)
+    token_expiry = Column(DateTime, nullable=True)    # When the QBO access token expires
+
+    organization = relationship("Organization", back_populates="quickbooks_account")
+
+class SyncJob(Base):
+    __tablename__ = "sync_jobs"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"))
+    start_time = Column(DateTime, default=datetime.utcnow)
+    end_time = Column(DateTime, nullable=True)
+    status = Column(String(20), nullable=False, default="pending")  # e.g., 'pending', 'success', 'partial', 'failed'
+    summary = Column(Text, nullable=True)  # Summary text (e.g., "Processed X records, Y errors")
+
+    logs = relationship("SyncLog", back_populates="job")
+
+class SyncLog(Base):
+    __tablename__ = "sync_logs"
+    id = Column(Integer, primary_key=True)
+    sync_job_id = Column(Integer, ForeignKey("sync_jobs.id"))
+    stripe_id = Column(String(50), nullable=True)  # Stripe object ID (charge, refund, etc.)
+    qb_id = Column(String(50), nullable=True)      # QuickBooks object ID (Payment, Deposit, etc.)
+    txn_type = Column(String(20), nullable=True)   # 'charge', 'refund', 'deposit', etc.
+    status = Column(String(10), nullable=False)    # 'success' or 'failed'
+    message = Column(Text, nullable=True)          # Details or error message
+
+    job = relationship("SyncJob", back_populates="logs")
+
+class Setting(Base):
+    __tablename__ = "settings"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), unique=True)
+    sync_mode = Column(String(20), nullable=False, default="transaction")  # 'transaction' or 'daily_summary'
+
+    organization = relationship("Organization", back_populates="settings")
+
+backend/auth.py
+"""
+User authentication and authorization (register, login, and retrieve current user).
+Implements JWT token generation and password hashing.
+"""
+from datetime import datetime, timedelta
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from pydantic import BaseModel
+
+from . import models, config
+from .main import get_db
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+# Password hashing configuration (using bcrypt)
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+# JWT token creation helper
+def create_access_token(data: dict, expires_delta: timedelta = None) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=config.ACCESS_TOKEN_EXPIRE_MINUTES))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, config.SECRET_KEY, algorithm=config.ALGORITHM)
+
+# OAuth2 password flow setup for FastAPI (for login)
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login")
+
+# Pydantic models for request bodies
+class UserRegisterRequest(BaseModel):
+    email: str
+    password: str
+    role: str = "user"
+
+class UserLoginRequest(BaseModel):
+    email: str
+    password: str
+
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> models.User:
+    """Validate JWT and retrieve the current user."""
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
+        user_id: str = payload.get("sub")
+        if user_id is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+    user = db.query(models.User).get(int(user_id))
+    if not user:
+        raise credentials_exception
+    return user
+
+@router.post("/register")
+def register_user(request: UserRegisterRequest, db: Session = Depends(get_db)):
+    # Check if email already in use
+    if db.query(models.User).filter(models.User.email == request.email).first():
+        raise HTTPException(status_code=400, detail="Email already registered")
+    # Create a new organization for this user (each user = one org in current design)
+    org = models.Organization(name=request.email)  # Using email as default org name (could be company name)
+    db.add(org)
+    db.flush()  # get org.id
+    # Ensure role is valid
+    role = request.role.lower()
+    if role not in ("user", "accountant", "agency"):
+        role = "user"
+    # Create user record
+    new_user = models.User(
+        email=request.email,
+        password_hash=hash_password(request.password),
+        role=role,
+        org_id=org.id
+    )
+    db.add(new_user)
+    db.commit()
+    return {"message": "User registered successfully"}
+
+@router.post("/login")
+def login_user(request: UserLoginRequest, db: Session = Depends(get_current_user)):
+    # Validate credentials
+    user = db.query(models.User).filter(models.User.email == request.email).first()
+    if not user or not verify_password(request.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    # Create JWT token with user ID and role
+    token_data = {"sub": str(user.id), "role": user.role}
+    access_token = create_access_token(token_data)
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {"id": user.id, "email": user.email, "role": user.role}
+    }
+
+@router.get("/me")
+def get_me(current_user: models.User = Depends(get_current_user)):
+    # Return current logged-in user's info
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "role": current_user.role,
+        "organization": current_user.organization.name
+    }
+
+backend/integration.py
+"""
+Routes for integrating with external APIs: Stripe and QuickBooks OAuth flows, status, and disconnect.
+Manages OAuth2 authorization redirects and token exchange.
+"""
+import secrets, hmac, hashlib, base64, requests
+from fastapi import APIRouter, Depends, HTTPException
+from starlette.responses import RedirectResponse
+from requests.auth import HTTPBasicAuth
+from sqlalchemy.orm import Session
+
+from . import models, config
+from .auth import get_current_user
+from .main import get_db
+
+router = APIRouter(prefix="/integrations", tags=["integrations"])
+
+# Initialize Stripe SDK and set API version
+import stripe
+stripe.api_version = "2020-08-27"
+
+def generate_signed_state(user_id: int) -> str:
+    """Generate a state parameter containing user_id and a nonce, signed with SECRET_KEY."""
+    nonce = secrets.token_hex(8)
+    raw = f"{user_id}:{nonce}"
+    sig = hmac.new(config.SECRET_KEY.encode(), raw.encode(), digestmod=hashlib.sha256).hexdigest()
+    return f"{user_id}:{nonce}:{sig}"
+
+def verify_signed_state(state: str) -> int:
+    """Verify and extract user_id from signed state parameter."""
+    try:
+        user_id_str, nonce, sig = state.split(":")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid state parameter")
+    expected_sig = hmac.new(config.SECRET_KEY.encode(), f"{user_id_str}:{nonce}".encode(), digestmod=hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        raise HTTPException(status_code=400, detail="Invalid state parameter")
+    return int(user_id_str)
+
+@router.get("/stripe/connect")
+def connect_stripe(current_user: models.User = Depends(get_current_user)):
+    # Generate a signed state token to protect against CSRF and encode user identity
+    state = generate_signed_state(current_user.id)
+    params = {
+        "response_type": "code",
+        "client_id": config.STRIPE_CLIENT_ID,
+        "scope": "read_write",
+        "state": state,
+        "redirect_uri": config.STRIPE_REDIRECT_URI
+    }
+    # Redirect user to Stripe's OAuth authorization URL
+    from urllib.parse import urlencode
+    url = f"https://connect.stripe.com/oauth/authorize?{urlencode(params)}"
+    return RedirectResponse(url)
+
+@router.get("/stripe/callback")
+def stripe_callback(code: str = None, state: str = None, error: str = None, db: Session = Depends(get_db)):
+    # Handle redirect from Stripe
+    if error or not code:
+        # User denied or an error occurred
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    # Verify state token and identify user
+    user_id = verify_signed_state(state or "")
+    user = db.query(models.User).get(user_id)
+    if not user:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    # Exchange authorization code for tokens (Stripe OAuth):contentReference[oaicite:0]{index=0}
+    token_resp = requests.post("https://connect.stripe.com/oauth/token", data={
+        "client_secret": config.STRIPE_CLIENT_SECRET,
+        "code": code,
+        "grant_type": "authorization_code"
+    })
+    data = token_resp.json()
+    if data.get("error"):
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    stripe_account_id = data.get("stripe_user_id") or data.get("account_id")
+    access_token = data.get("access_token")
+    refresh_token = data.get("refresh_token")
+    if not stripe_account_id or not access_token:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    # Store Stripe account tokens in DB (create or update)
+    acct = db.query(models.StripeAccount).filter_by(org_id=user.org_id).first()
+    if not acct:
+        acct = models.StripeAccount(org_id=user.org_id, stripe_account_id=stripe_account_id)
+    acct.stripe_account_id = stripe_account_id
+    acct.access_token = access_token
+    acct.refresh_token = refresh_token or ""
+    acct.last_sync_time = None  # reset sync timestamp on (re)connect
+    db.add(acct)
+    db.commit()
+    return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=success")
+
+@router.get("/quickbooks/connect")
+def connect_quickbooks(current_user: models.User = Depends(get_current_user)):
+    state = generate_signed_state(current_user.id)
+    scopes = "com.intuit.quickbooks.accounting"
+    params = {
+        "client_id": config.QBO_CLIENT_ID,
+        "response_type": "code",
+        "scope": scopes,
+        "redirect_uri": config.QBO_REDIRECT_URI,
+        "state": state
+    }
+    from urllib.parse import urlencode
+    url = f"https://appcenter.intuit.com/connect/oauth2?{urlencode(params)}"
+    return RedirectResponse(url)
+
+@router.get("/quickbooks/callback")
+def quickbooks_callback(code: str = None, state: str = None, realmId: str = None, error: str = None, db: Session = Depends(get_db)):
+    if error or not code or not realmId:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=error")
+    user_id = verify_signed_state(state or "")
+    user = db.query(models.User).get(user_id)
+    if not user:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=error")
+    # Exchange authorization code for tokens (QuickBooks OAuth):contentReference[oaicite:1]{index=1}
+    token_resp = requests.post(
+        "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": config.QBO_REDIRECT_URI
+        },
+        auth=HTTPBasicAuth(config.QBO_CLIENT_ID, config.QBO_CLIENT_SECRET)
+    )
+    token_data = token_resp.json()
+    if "access_token" not in token_data:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=error")
+    access_token = token_data["access_token"]
+    refresh_token = token_data.get("refresh_token")
+    expires_in = token_data.get("expires_in", 3600)
+    token_expiry = datetime.utcnow() + timedelta(seconds=expires_in)
+    # Store QuickBooks tokens in DB (create or update)
+    acct = db.query(models.QuickBooksAccount).filter_by(org_id=user.org_id).first()
+    if not acct:
+        acct = models.QuickBooksAccount(org_id=user.org_id, realm_id=realmId)
+    acct.realm_id = realmId
+    acct.access_token = access_token
+    acct.refresh_token = refresh_token or acct.refresh_token
+    acct.token_expiry = token_expiry
+    db.add(acct)
+    db.commit()
+    return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=success")
+
+@router.get("/status")
+def integration_status(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    stripe_ok = bool(db.query(models.StripeAccount).filter_by(org_id=current_user.org_id).first())
+    qb_ok = bool(db.query(models.QuickBooksAccount).filter_by(org_id=current_user.org_id).first())
+    return {"stripe_connected": stripe_ok, "quickbooks_connected": qb_ok}
+
+@router.post("/disconnect/{service}")
+def disconnect_service(service: str, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    service = service.lower()
+    if service == "stripe":
+        acct = db.query(models.StripeAccount).filter_by(org_id=current_user.org_id).first()
+        if acct:
+            stripe_acct_id = acct.stripe_account_id
+            # Revoke Stripe token via API (optional: platform can also remove access):contentReference[oaicite:2]{index=2}
+            try:
+                requests.post("https://connect.stripe.com/oauth/deauthorize", data={
+                    "client_id": config.STRIPE_CLIENT_ID,
+                    "client_secret": config.STRIPE_CLIENT_SECRET,
+                    "stripe_user_id": stripe_acct_id
+                })
+            except Exception:
+                pass
+            db.delete(acct)
+            db.commit()
+    elif service == "quickbooks":
+        acct = db.query(models.QuickBooksAccount).filter_by(org_id=current_user.org_id).first()
+        if acct:
+            # Intuit doesn't provide a direct API call for app disconnect in OAuth2 (user can revoke in their account)
+            db.delete(acct)
+            db.commit()
+    else:
+        raise HTTPException(status_code=400, detail="Unknown service")
+    return {"message": f"{service.capitalize()} disconnected"}
+
+backend/sync.py
+"""
+Synchronization logic: endpoints to run sync jobs, view logs, and retry failed items.
+Contains the core reconciliation between Stripe and QuickBooks.
+"""
+from datetime import datetime, timedelta
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+import requests
+
+from . import models, config
+from .auth import get_current_user
+from .main import get_db
+from .integration import stripe  # use configured Stripe SDK from integration.py
+
+router = APIRouter(prefix="/sync", tags=["sync"])
+
+# Helper: refresh Stripe access token using refresh_token
+def refresh_stripe_token(acct: models.StripeAccount) -> bool:
+    if not acct.refresh_token:
+        return False
+    resp = requests.post("https://connect.stripe.com/oauth/token", data={
+        "grant_type": "refresh_token",
+        "refresh_token": acct.refresh_token,
+        "client_secret": config.STRIPE_CLIENT_SECRET
+    })
+    data = resp.json()
+    if "access_token" in data:
+        acct.access_token = data["access_token"]
+        if "refresh_token" in data:
+            acct.refresh_token = data["refresh_token"]
+        return True
+    return False
+
+# Helper: refresh QuickBooks access token using refresh_token
+def refresh_qbo_token(acct: models.QuickBooksAccount) -> bool:
+    resp = requests.post(
+        "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        data={"grant_type": "refresh_token", "refresh_token": acct.refresh_token},
+        auth=requests.auth.HTTPBasicAuth(config.QBO_CLIENT_ID, config.QBO_CLIENT_SECRET)
+    )
+    data = resp.json()
+    if "access_token" in data:
+        acct.access_token = data["access_token"]
+        if "refresh_token" in data:
+            acct.refresh_token = data["refresh_token"]
+        # Update token_expiry if provided
+        expires_in = data.get("expires_in")
+        if expires_in:
+            acct.token_expiry = datetime.utcnow() + timedelta(seconds=expires_in)
+        return True
+    return False
+
+@router.post("/run")
+def run_sync(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    org_id = current_user.org_id
+    # Ensure both integrations are connected
+    stripe_acct = db.query(models.StripeAccount).filter_by(org_id=org_id).first()
+    qb_acct = db.query(models.QuickBooksAccount).filter_by(org_id=org_id).first()
+    if not stripe_acct or not qb_acct:
+        raise HTTPException(status_code=400, detail="Stripe and QuickBooks must be connected to sync.")
+    # Determine sync mode (transaction vs daily_summary)
+    setting = db.query(models.Setting).filter_by(org_id=org_id).first()
+    sync_mode = setting.sync_mode if setting else "transaction"
+    # Create a SyncJob record to track this sync run
+    sync_job = models.SyncJob(org_id=org_id, start_time=datetime.utcnow(), status="in_progress")
+    db.add(sync_job); db.commit(); db.refresh(sync_job)
+    job_id = sync_job.id
+
+    errors = 0
+    successes = 0
+    try:
+        # Refresh tokens to ensure we have valid API access
+        refresh_stripe_token(stripe_acct)
+        refresh_qbo_token(qb_acct)
+        db.commit()
+        # Set Stripe API key for this sync run
+        stripe.api_key = stripe_acct.access_token
+
+        if sync_mode == "transaction":
+            # ** Per-transaction sync mode **
+            last_sync = stripe_acct.last_sync_time
+            params = {"limit": 100}
+            if last_sync:
+                params["created"] = {"gt": int(last_sync.timestamp())}
+            charges = stripe.Charge.list(**params)
+            refunds = stripe.Refund.list(**params)
+            for charge in charges.auto_paging_iter():
+                charge_id = charge.id
+                # Skip if already synced successfully in any previous job
+                already_done = db.query(models.SyncLog).filter_by(stripe_id=charge_id, status="success").first()
+                if already_done:
+                    continue
+                # Identify QuickBooks invoice by number or metadata
+                invoice_no = None
+                if charge.metadata and "invoice" in charge.metadata:
+                    invoice_no = charge.metadata["invoice"]
+                elif charge.description:
+                    invoice_no = charge.description
+                # Convert Stripe amount (cents) to decimal
+                amt_value = float(charge.amount)
+                if charge.currency.upper() not in {"JPY", "KRW"}:
+                    amt_value /= 100.0
+                qb_invoice_id = None
+                customer_id = None
+                if invoice_no:
+                    # Query QuickBooks for an invoice with matching DocNumber
+                    query = f"select * from Invoice where DocNumber='{invoice_no}'"
+                    url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/query"
+                    headers = {
+                        "Authorization": f"Bearer {qb_acct.access_token}",
+                        "Accept": "application/json"
+                    }
+                    res = requests.get(url, headers=headers, params={"query": query})
+                    inv_resp = res.json()
+                    invoices = inv_resp.get("QueryResponse", {}).get("Invoice", [])
+                    if invoices:
+                        inv = invoices[0]
+                        qb_invoice_id = inv.get("Id")
+                        customer_id = inv.get("CustomerRef", {}).get("value")
+                        # If invoice exists but already fully paid, skip to avoid duplicate payment
+                        if inv.get("Balance", 0) == 0:
+                            log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, qb_id=qb_invoice_id,
+                                                  txn_type="charge", status="failed",
+                                                  message=f"Invoice {invoice_no} already paid in QuickBooks")
+                            db.add(log); db.commit()
+                            errors += 1
+                            continue
+                if not qb_invoice_id:
+                    # Could not find matching invoice
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, txn_type="charge", status="failed",
+                                          message=f"No matching invoice for Stripe charge {charge_id}")
+                    db.add(log); db.commit()
+                    errors += 1
+                    continue
+                # Create Payment in QuickBooks linking to the invoice:contentReference[oaicite:3]{index=3}
+                payment_payload = {
+                    "CustomerRef": {"value": customer_id},
+                    "TotalAmt": amt_value,
+                    "Line": [{
+                        "Amount": amt_value,
+                        "LinkedTxn": [{"TxnId": qb_invoice_id, "TxnType": "Invoice"}]
+                    }]
+                }
+                pay_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/payment?minorversion=65"
+                headers = {
+                    "Authorization": f"Bearer {qb_acct.access_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json"
+                }
+                pay_res = requests.post(pay_url, headers=headers, json=payment_payload)
+                if pay_res.status_code in (200, 201):
+                    payment = pay_res.json().get("Payment", {})
+                    qb_payment_id = payment.get("Id")
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, qb_id=qb_payment_id,
+                                          txn_type="charge", status="success",
+                                          message=f"Recorded payment for invoice {invoice_no}")
+                    db.add(log); successes += 1
+                else:
+                    err_msg = pay_res.text[:200]
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, txn_type="charge", status="failed",
+                                          message=f"Failed to record payment for charge {charge_id}: {err_msg}")
+                    db.add(log); errors += 1
+                db.commit()
+            # Process Stripe refunds
+            for refund in refunds.auto_paging_iter():
+                refund_id = refund.id
+                already_done = db.query(models.SyncLog).filter_by(stripe_id=refund_id, status="success").first()
+                if already_done:
+                    continue
+                charge_id = refund.charge
+                orig_payment_log = db.query(models.SyncLog).filter_by(stripe_id=charge_id, status="success").first()
+                if not orig_payment_log or not orig_payment_log.qb_id:
+                    # No corresponding QuickBooks payment to refund
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=refund_id, txn_type="refund", status="failed",
+                                          message=f"Refund {refund_id} for charge {charge_id} not synced (invoice/payment not found)")
+                    db.add(log); errors += 1; db.commit()
+                    continue
+                # In this implementation, we do not automatically create a RefundReceipt or CreditMemo.
+                # Log the refund for manual handling in QuickBooks.
+                log = models.SyncLog(sync_job_id=job_id, stripe_id=refund_id, txn_type="refund", status="failed",
+                                      message=f"Refund {refund_id} requires manual entry in QuickBooks")
+                db.add(log); errors += 1; db.commit()
+                # (Future enhancement: create a CreditMemo or record a refund in QuickBooks for the customer)
+        else:
+            # ** Daily summary sync mode **
+            last_sync = stripe_acct.last_sync_time
+            start_ts = int(last_sync.timestamp()) if last_sync else 0
+            charges = stripe.BalanceTransaction.list(type="charge", created={"gt": start_ts}, limit=1000)
+            refunds = stripe.BalanceTransaction.list(type="refund", created={"gt": start_ts}, limit=1000)
+            # Tally totals by date
+            day_totals = {}
+            def add_total(day, key, amount):
+                day_totals.setdefault(day, {"gross": 0.0, "refunds": 0.0, "fees": 0.0})
+                day_totals[day][key] += amount
+            for bt in charges.auto_paging_iter():
+                day = datetime.fromtimestamp(bt.created).date()
+                gross = bt.amount / 100.0
+                fee = (bt.fee or 0) / 100.0
+                add_total(day, "gross", gross)
+                add_total(day, "fees", fee)
+            for bt in refunds.auto_paging_iter():
+                day = datetime.fromtimestamp(bt.created).date()
+                refund_amt = -bt.amount / 100.0  # bt.amount is negative for refunds
+                add_total(day, "refunds", refund_amt)
+            # Create one Bank Deposit per day with net sales and fees
+            for day, totals in day_totals.items():
+                gross = totals["gross"]
+                refunds_total = totals["refunds"]
+                fees = totals["fees"]
+                net_sales = gross - refunds_total
+                if net_sales <= 0:
+                    # No positive deposit to record (net negative or zero day)
+                    if net_sales < 0:
+                        log = models.SyncLog(sync_job_id=job_id, stripe_id=f"DEPOSIT-{day}", txn_type="deposit",
+                                              status="failed",
+                                              message=f"Net negative on {day}: sales {gross:.2f}, refunds {refunds_total:.2f} (no deposit created)")
+                        db.add(log); errors += 1
+                    continue
+                deposit_payload = {
+                    "TxnDate": day.strftime("%Y-%m-%d"),
+                    "DepositToAccountRef": {"value": "BANK_ACCOUNT_ID"},  # FIXME: set correct bank account ID
+                    "Line": [
+                        {
+                            "Amount": net_sales,
+                            "DepositLineDetail": {"AccountRef": {"value": "INCOME_ACCOUNT_ID"}}  # FIXME: income account ID
+                        },
+                        {
+                            "Amount": -fees,
+                            "DepositLineDetail": {"AccountRef": {"value": "EXPENSE_ACCOUNT_ID"}}  # FIXME: fee expense account ID
+                        }
+                    ]
+                }
+                dep_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/deposit?minorversion=65"
+                headers = {
+                    "Authorization": f"Bearer {qb_acct.access_token}",
+                    "Content-Type": "application/json"
+                }
+                dep_res = requests.post(dep_url, headers=headers, json=deposit_payload)
+                if dep_res.status_code in (200, 201):
+                    dep = dep_res.json().get("Deposit", {})
+                    dep_id = dep.get("Id")
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=f"DEPOSIT-{day}", qb_id=dep_id,
+                                          txn_type="deposit", status="success",
+                                          message=f"Deposit for {day} created (Gross={gross:.2f}, Fees={fees:.2f})")
+                    db.add(log); successes += 1
+                else:
+                    err_msg = dep_res.text[:100]
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=f"DEPOSIT-{day}", txn_type="deposit", status="failed",
+                                          message=f"Failed to create deposit for {day}: {err_msg}")
+                    db.add(log); errors += 1
+                db.commit()
+        # Update last_sync_time on StripeAccount if fully successful
+        if errors == 0:
+            stripe_acct.last_sync_time = datetime.utcnow()
+            db.commit()
+        # Mark SyncJob status and summary
+        final_status = "success"
+        if errors > 0 and successes > 0:
+            final_status = "partial"
+        elif errors > 0 and successes == 0:
+            final_status = "failed"
+        sync_job.status = final_status
+        sync_job.end_time = datetime.utcnow()
+        sync_job.summary = f"Synced {successes} items with {errors} errors."
+        db.commit()
+    except Exception as e:
+        # Catch any unexpected exceptions, mark job failed
+        sync_job.status = "failed"
+        sync_job.end_time = datetime.utcnow()
+        sync_job.summary = f"Sync failed: {str(e)}"
+        db.commit()
+        raise
+    return {"job_id": job_id, "status": sync_job.status, "errors": errors, "successes": successes}
+
+@router.get("/jobs")
+def list_jobs(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    jobs = db.query(models.SyncJob).filter_by(org_id=current_user.org_id).order_by(models.SyncJob.start_time.desc()).limit(10).all()
+    return [
+        {
+            "id": job.id,
+            "start_time": job.start_time.isoformat(),
+            "end_time": job.end_time.isoformat() if job.end_time else None,
+            "status": job.status,
+            "summary": job.summary
+        }
+        for job in jobs
+    ]
+
+@router.get("/jobs/{job_id}/logs")
+def get_job_logs(job_id: int, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = db.query(models.SyncJob).filter_by(id=job_id, org_id=current_user.org_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    log_entries = db.query(models.SyncLog).filter_by(sync_job_id=job_id).all()
+    return [
+        {
+            "id": log.id,
+            "stripe_id": log.stripe_id,
+            "qb_id": log.qb_id,
+            "type": log.txn_type,
+            "status": log.status,
+            "message": log.message
+        }
+        for log in log_entries
+    ]
+
+@router.post("/retry/{log_id}")
+def retry_sync_item(log_id: int, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    log = db.query(models.SyncLog).join(models.SyncJob).filter(
+        models.SyncLog.id == log_id,
+        models.SyncJob.org_id == current_user.org_id
+    ).first()
+    if not log:
+        raise HTTPException(status_code=404, detail="Log entry not found")
+    stripe_acct = db.query(models.StripeAccount).filter_by(org_id=current_user.org_id).first()
+    qb_acct = db.query(models.QuickBooksAccount).filter_by(org_id=current_user.org_id).first()
+    if not stripe_acct or not qb_acct:
+        raise HTTPException(status_code=400, detail="Integrations not configured")
+    stripe.api_key = stripe_acct.access_token
+    if log.txn_type == "charge":
+        charge_id = log.stripe_id
+        charge = stripe.Charge.retrieve(charge_id)
+        invoice_no = None
+        if charge.metadata and "invoice" in charge.metadata:
+            invoice_no = charge.metadata["invoice"]
+        elif charge.description:
+            invoice_no = charge.description
+        amount_value = float(charge.amount)
+        if charge.currency.upper() not in {"JPY", "KRW"}:
+            amount_value /= 100.0
+        qb_invoice_id = None
+        customer_id = None
+        if invoice_no:
+            query = f"select * from Invoice where DocNumber='{invoice_no}'"
+            url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/query"
+            headers = {"Authorization": f"Bearer {qb_acct.access_token}", "Accept": "application/json"}
+            res = requests.get(url, headers=headers, params={"query": query})
+            invs = res.json().get("QueryResponse", {}).get("Invoice", [])
+            if invs:
+                inv = invs[0]
+                qb_invoice_id = inv.get("Id")
+                customer_id = inv.get("CustomerRef", {}).get("value")
+        if not qb_invoice_id:
+            raise HTTPException(status_code=400, detail="Matching invoice not found; cannot retry this charge")
+        payment_payload = {
+            "CustomerRef": {"value": customer_id},
+            "TotalAmt": amount_value,
+            "Line": [{
+                "Amount": amount_value,
+                "LinkedTxn": [{"TxnId": qb_invoice_id, "TxnType": "Invoice"}]
+            }]
+        }
+        pay_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/payment"
+        headers = {"Authorization": f"Bearer {qb_acct.access_token}", "Content-Type": "application/json"}
+        pay_res = requests.post(pay_url, headers=headers, json=payment_payload)
+        if pay_res.status_code in (200, 201):
+            payment = pay_res.json().get("Payment", {})
+            new_id = payment.get("Id")
+            log.status = "success"
+            log.qb_id = new_id
+            log.message = "Retried successfully"
+            db.commit()
+            return {"result": "success", "qb_id": new_id}
+        else:
+            err = pay_res.text[:100]
+            log.status = "failed"
+            log.message = f"Retry failed: {err}"
+            db.commit()
+            return {"result": "failed", "error": err}
+    elif log.txn_type == "refund":
+        # Not automated - user must handle manually
+        raise HTTPException(status_code=400, detail="Refund retries must be handled manually in QuickBooks")
+    elif log.txn_type == "deposit":
+        if log.stripe_id and log.stripe_id.startswith("DEPOSIT-"):
+            date_str = log.stripe_id.split("-", 1)[1]
+            try:
+                day = datetime.fromisoformat(date_str).date()
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid deposit identifier")
+            start = datetime(day.year, day.month, day.day)
+            end = start + timedelta(days=1)
+            charges = stripe.BalanceTransaction.list(type="charge", created={"gte": int(start.timestamp()), "lt": int(end.timestamp())})
+            refunds = stripe.BalanceTransaction.list(type="refund", created={"gte": int(start.timestamp()), "lt": int(end.timestamp())})
+            gross = sum(bt.amount for bt in charges) / 100.0
+            fees = sum((bt.fee or 0) for bt in charges) / 100.0
+            refunds_total = sum(-bt.amount for bt in refunds) / 100.0
+            net_sales = gross - refunds_total
+            if net_sales <= 0:
+                log.status = "failed"
+                log.message = f"No positive net sales on {date_str} to deposit"
+                db.commit()
+                return {"result": "failed", "message": log.message}
+            deposit_payload = {
+                "TxnDate": day.strftime("%Y-%m-%d"),
+                "DepositToAccountRef": {"value": "BANK_ACCOUNT_ID"},
+                "Line": [
+                    {"Amount": net_sales, "DepositLineDetail": {"AccountRef": {"value": "INCOME_ACCOUNT_ID"}}},
+                    {"Amount": -fees, "DepositLineDetail": {"AccountRef": {"value": "EXPENSE_ACCOUNT_ID"}}}
+                ]
+            }
+            dep_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/deposit"
+            headers = {"Authorization": f"Bearer {qb_acct.access_token}", "Content-Type": "application/json"}
+            dep_res = requests.post(dep_url, headers=headers, json=deposit_payload)
+            if dep_res.status_code in (200, 201):
+                dep = dep_res.json().get("Deposit", {})
+                dep_id = dep.get("Id")
+                log.status = "success"
+                log.qb_id = dep_id
+                log.message = f"Deposit for {date_str} retried successfully"
+                db.commit()
+                return {"result": "success", "qb_id": dep_id}
+            else:
+                err = dep_res.text[:100]
+                log.status = "failed"
+                log.message = f"Retry deposit failed: {err}"
+                db.commit()
+                return {"result": "failed", "error": err}
+    raise HTTPException(status_code=400, detail="Unsupported retry operation")
+
+backend/requirements.txt
+fastapi
+uvicorn[standard]
+SQLAlchemy
+psycopg2-binary
+python-jose
+passlib[bcrypt]
+stripe
+requests
+
+Frontend
+frontend/package.json
+{
+  "name": "stripe-qbo-sync",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "axios": "^0.27.2",
+    "react": "^18.0.0",
+    "react-dom": "^18.0.0",
+    "react-router-dom": "^6.3.0",
+    "tailwindcss": "^3.0.0",
+    "autoprefixer": "^10.4.0",
+    "postcss": "^8.4.0"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build"
+  }
+}
+
+frontend/tailwind.config.js
+module.exports = {
+  content: ["./src/**/*.{js,jsx,ts,tsx}"],
+  theme: {
+    extend: {}
+  },
+  plugins: []
+}
+
+frontend/postcss.config.js
+module.exports = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {}
+  }
+}
+
+frontend/src/index.css
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  @apply bg-gray-50;
+}
+
+frontend/src/index.js
+import React from 'react';
+import ReactDOM from 'react-dom';
+import './index.css';
+import App from './App';
+import { AuthProvider } from './context/AuthContext';
+
+ReactDOM.render(
+  <React.StrictMode>
+    <AuthProvider>
+      <App />
+    </AuthProvider>
+  </React.StrictMode>,
+  document.getElementById('root')
+);
+
+frontend/src/context/AuthContext.js
+import React, { createContext, useContext, useState, useEffect } from 'react';
+
+const AuthContext = createContext();
+
+export const AuthProvider = ({ children }) => {
+  const [user, setUser] = useState(null);
+  const [token, setToken] = useState(null);
+
+  // On mount, load user and token from localStorage if available
+  useEffect(() => {
+    const storedToken = localStorage.getItem('token');
+    const storedUser = localStorage.getItem('user');
+    if (storedToken && storedUser) {
+      setToken(storedToken);
+      setUser(JSON.parse(storedUser));
+    }
+  }, []);
+
+  // Login function: call backend API and store token/user on success
+  const login = async (email, password) => {
+    try {
+      const res = await fetch('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      });
+      if (!res.ok) throw new Error('Invalid credentials');
+      const data = await res.json();
+      localStorage.setItem('token', data.access_token);
+      localStorage.setItem('user', JSON.stringify(data.user));
+      setToken(data.access_token);
+      setUser(data.user);
+      return true;
+    } catch (err) {
+      console.error('Login error:', err);
+      return false;
+    }
+  };
+
+  // Logout function: clear local storage and state
+  const logout = () => {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+    setToken(null);
+    setUser(null);
+  };
+
+  // Helper to include auth token in fetch requests
+  const authFetch = async (url, options = {}) => {
+    options.headers = {
+      ...options.headers,
+      Authorization: `Bearer ${token}`
+    };
+    return fetch(url, options);
+  };
+
+  return (
+    <AuthContext.Provider value={{ user, token, login, logout, authFetch }}>
+      {children}
+    </AuthContext.Provider>
+  );
+};
+
+export const useAuth = () => useContext(AuthContext);
+
+frontend/src/App.jsx
+import React from 'react';
+import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { useAuth } from './context/AuthContext';
+import NavBar from './components/NavBar';
+import Login from './pages/Login';
+import Register from './pages/Register';
+import Dashboard from './pages/Dashboard';
+import Integrations from './pages/Integrations';
+import Settings from './pages/Settings';
+import Logs from './pages/Logs';
+
+function App() {
+  const { user } = useAuth();
+  return (
+    <Router>
+      {user && <NavBar />}
+      <Routes>
+        <Route path="/login" element={user ? <Navigate to="/" /> : <Login />} />
+        <Route path="/register" element={user ? <Navigate to="/" /> : <Register />} />
+        <Route path="/" element={user ? <Dashboard /> : <Navigate to="/login" />} />
+        <Route path="/integrations" element={user ? <Integrations /> : <Navigate to="/login" />} />
+        <Route path="/settings" element={user ? <Settings /> : <Navigate to="/login" />} />
+        <Route path="/logs" element={user ? <Logs /> : <Navigate to="/login" />} />
+      </Routes>
+    </Router>
+  );
+}
+
+export default App;
+
+frontend/src/components/NavBar.jsx
+import React from 'react';
+import { Link } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
+
+const NavBar = () => {
+  const { user, logout } = useAuth();
+  if (!user) return null;
+  return (
+    <nav className="bg-gray-800 text-white p-4 flex justify-between">
+      <div>
+        <Link className="mr-4 hover:underline" to="/">Dashboard</Link>
+        <Link className="mr-4 hover:underline" to="/integrations">Integrations</Link>
+        <Link className="mr-4 hover:underline" to="/settings">Settings</Link>
+        <Link className="mr-4 hover:underline" to="/logs">Logs</Link>
+      </div>
+      <div>
+        <span className="mr-4">Hello, {user.email}</span>
+        <button onClick={logout} className="bg-red-500 px-3 py-1 rounded">Logout</button>
+      </div>
+    </nav>
+  );
+};
+
+export default NavBar;
+
+frontend/src/pages/Login.jsx
+import React, { useState } from 'react';
+import { useAuth } from '../context/AuthContext';
+import { useNavigate, Link } from 'react-router-dom';
+
+const Login = () => {
+  const { login } = useAuth();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const success = await login(email, password);
+    if (!success) {
+      setError('Invalid email or password');
+    } else {
+      navigate('/');
+    }
+  };
+
+  return (
+    <div className="max-w-sm mx-auto mt-20 p-6 bg-white shadow">
+      <h1 className="text-2xl font-bold mb-4">Login</h1>
+      {error && <div className="text-red-600 mb-2">{error}</div>}
+      <form onSubmit={handleSubmit}>
+        <div className="mb-3">
+          <label className="block mb-1 text-sm font-medium">Email</label>
+          <input 
+            type="email" value={email} onChange={e => setEmail(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <div className="mb-4">
+          <label className="block mb-1 text-sm font-medium">Password</label>
+          <input 
+            type="password" value={password} onChange={e => setPassword(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <button type="submit" className="w-full bg-blue-600 text-white py-2 rounded">Login</button>
+      </form>
+      <p className="mt-4 text-sm text-center">
+        No account? <Link className="text-blue-600 underline" to="/register">Sign up</Link>
+      </p>
+    </div>
+  );
+};
+
+export default Login;
+
+frontend/src/pages/Register.jsx
+import React, { useState } from 'react';
+import { useNavigate, Link } from 'react-router-dom';
+
+const Register = () => {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [role, setRole] = useState('user');
+  const [error, setError] = useState('');
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const res = await fetch('/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, role })
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.detail || 'Registration failed');
+      }
+      // On success, redirect to login
+      navigate('/login');
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  return (
+    <div className="max-w-sm mx-auto mt-20 p-6 bg-white shadow">
+      <h1 className="text-2xl font-bold mb-4">Register</h1>
+      {error && <div className="text-red-600 mb-2">{error}</div>}
+      <form onSubmit={handleSubmit}>
+        <div className="mb-3">
+          <label className="block mb-1 text-sm font-medium">Email</label>
+          <input 
+            type="email" value={email} onChange={e => setEmail(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <div className="mb-3">
+          <label className="block mb-1 text-sm font-medium">Password</label>
+          <input 
+            type="password" value={password} onChange={e => setPassword(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <div className="mb-4">
+          <label className="block mb-1 text-sm font-medium">Role</label>
+          <select value={role} onChange={e => setRole(e.target.value)} className="w-full border px-2 py-2">
+            <option value="user">Business (Standard User)</option>
+            <option value="accountant">Accountant</option>
+            <option value="agency">Agency</option>
+          </select>
+        </div>
+        <button type="submit" className="w-full bg-blue-600 text-white py-2 rounded">Sign Up</button>
+      </form>
+      <p className="mt-4 text-sm text-center">
+        Have an account? <Link className="text-blue-600 underline" to="/login">Login</Link>
+      </p>
+    </div>
+  );
+};
+
+export default Register;
+
+frontend/src/pages/Dashboard.jsx
+import React, { useState, useEffect } from 'react';
+import { useAuth } from '../context/AuthContext';
+import { useNavigate } from 'react-router-dom';
+
+const Dashboard = () => {
+  const { user, authFetch } = useAuth();
+  const [status, setStatus] = useState({ stripe_connected: false, quickbooks_connected: false });
+  const [message, setMessage] = useState('');
+  const [syncing, setSyncing] = useState(false);
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    // Fetch integration connection status
+    authFetch('/integrations/status')
+      .then(res => res.json())
+      .then(data => setStatus(data))
+      .catch(err => console.error("Status fetch error:", err));
+  }, [authFetch]);
+
+  const handleSyncNow = async () => {
+    setMessage('');
+    setSyncing(true);
+    try {
+      const res = await authFetch('/sync/run', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        setMessage(`Sync completed with status: ${data.status.toUpperCase()}`);
+        // Navigate to Logs page to view details
+        navigate('/logs');
+      } else {
+        setMessage(`Sync failed: ${data.detail || 'Unknown error'}`);
+      }
+    } catch (err) {
+      console.error("Sync error:", err);
+      setMessage('Sync request failed');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">Dashboard</h1>
+      <p className="mb-4">Welcome, <strong>{user?.email}</strong>!</p>
+      {!status.stripe_connected || !status.quickbooks_connected ? (
+        <div className="bg-yellow-100 text-yellow-800 p-4 mb-4 rounded">
+          <p>Please connect your Stripe and QuickBooks accounts on the <strong>Integrations</strong> page.</p>
+        </div>
+      ) : (
+        <button onClick={handleSyncNow} disabled={syncing} className="bg-green-600 text-white px-4 py-2 rounded">
+          {syncing ? 'Syncing…' : 'Sync Now'}
+        </button>
+      )}
+      {message && <div className="mt-4">{message}</div>}
+    </div>
+  );
+};
+
+export default Dashboard;
+
+frontend/src/pages/Integrations.jsx
+import React, { useEffect, useState } from 'react';
+import { useAuth } from '../context/AuthContext';
+
+const Integrations = () => {
+  const { authFetch } = useAuth();
+  const [status, setStatus] = useState({ stripe_connected: false, quickbooks_connected: false });
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    // Check URL params for OAuth results
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('stripe') === 'success') {
+      setMessage('Stripe account connected successfully.');
+    } else if (params.get('stripe') === 'error') {
+      setMessage('Stripe connection failed or was canceled.');
+    }
+    if (params.get('quickbooks') === 'success') {
+      setMessage('QuickBooks account connected successfully.');
+    } else if (params.get('quickbooks') === 'error') {
+      setMessage('QuickBooks connection failed or was canceled.');
+    }
+    // Load integration status
+    authFetch('/integrations/status')
+      .then(res => res.json())
+      .then(data => setStatus(data))
+      .catch(err => console.error("Failed to fetch integration status:", err));
+  }, [authFetch]);
+
+  const handleDisconnect = async (service) => {
+    await authFetch(`/integrations/disconnect/${service}`, { method: 'POST' });
+    const data = await authFetch('/integrations/status').then(res => res.json());
+    setStatus(data);
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">Integrations</h1>
+      {message && <div className="mb-4 p-3 bg-green-100 text-green-800 rounded">{message}</div>}
+      <div className="mb-6">
+        <h2 className="text-xl font-semibold mb-2">Stripe</h2>
+        {status.stripe_connected ? (
+          <div>
+            <p className="mb-2">Stripe is connected.</p>
+            <button onClick={() => handleDisconnect('stripe')} className="bg-red-500 text-white px-3 py-1 rounded">
+              Disconnect Stripe
+            </button>
+          </div>
+        ) : (
+          <div>
+            <p className="mb-2">Stripe is not connected.</p>
+            <a href="/integrations/stripe/connect" className="bg-blue-600 text-white px-4 py-2 rounded inline-block">
+              Connect to Stripe
+            </a>
+          </div>
+        )}
+      </div>
+      <div>
+        <h2 className="text-xl font-semibold mb-2">QuickBooks Online</h2>
+        {status.quickbooks_connected ? (
+          <div>
+            <p className="mb-2">QuickBooks is connected.</p>
+            <button onClick={() => handleDisconnect('quickbooks')} className="bg-red-500 text-white px-3 py-1 rounded">
+              Disconnect QuickBooks
+            </button>
+          </div>
+        ) : (
+          <div>
+            <p className="mb-2">QuickBooks is not connected.</p>
+            <a href="/integrations/quickbooks/connect" className="bg-blue-600 text-white px-4 py-2 rounded inline-block">
+              Connect to QuickBooks
+            </a>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default Integrations;
+
+frontend/src/pages/Settings.jsx
+import React, { useState, useEffect } from 'react';
+import { useAuth } from '../context/AuthContext';
+
+const Settings = () => {
+  const { authFetch } = useAuth();
+  const [syncMode, setSyncMode] = useState('transaction');
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    authFetch('/sync/config')
+      .then(res => res.json())
+      .then(data => setSyncMode(data.sync_mode))
+      .catch(err => console.error("Failed to load sync config:", err));
+  }, [authFetch]);
+
+  const handleSave = async () => {
+    try {
+      const res = await authFetch(`/sync/config?mode=${syncMode}`, { method: 'POST' });
+      if (res.ok) {
+        setMessage('Settings saved.');
+      }
+    } catch (err) {
+      console.error("Failed to save settings:", err);
+    }
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">Settings</h1>
+      <div className="mb-4">
+        <label className="block font-medium mb-1">Sync Mode:</label>
+        <select value={syncMode} onChange={e => setSyncMode(e.target.value)} className="border px-3 py-2">
+          <option value="transaction">Per Transaction (each charge individually)</option>
+          <option value="daily_summary">Daily Summary (group transactions by day)</option>
+        </select>
+      </div>
+      <button onClick={handleSave} className="bg-blue-600 text-white px-4 py-2 rounded">Save Settings</button>
+      {message && <div className="mt-2 text-green-600">{message}</div>}
+    </div>
+  );
+};
+
+export default Settings;
+
+frontend/src/pages/Logs.jsx
+import React, { useState, useEffect } from 'react';
+import { useAuth } from '../context/AuthContext';
+
+const Logs = () => {
+  const { authFetch } = useAuth();
+  const [jobs, setJobs] = useState([]);
+  const [logsByJob, setLogsByJob] = useState({});
+  const [expandedJob, setExpandedJob] = useState(null);
+
+  useEffect(() => {
+    authFetch('/sync/jobs')
+      .then(res => res.json())
+      .then(data => setJobs(data))
+      .catch(err => console.error("Failed to load sync jobs:", err));
+  }, [authFetch]);
+
+  const toggleJob = async (jobId) => {
+    if (expandedJob === jobId) {
+      setExpandedJob(null);
+      return;
+    }
+    setExpandedJob(jobId);
+    if (!logsByJob[jobId]) {
+      const res = await authFetch(`/sync/jobs/${jobId}/logs`);
+      const data = await res.json();
+      setLogsByJob(prev => ({ ...prev, [jobId]: data }));
+    }
+  };
+
+  const retryLog = async (jobId, logId) => {
+    const res = await authFetch(`/sync/retry/${logId}`, { method: 'POST' });
+    if (res.ok) {
+      // Refresh logs for that job
+      const data = await authFetch(`/sync/jobs/${jobId}/logs`).then(r => r.json());
+      setLogsByJob(prev => ({ ...prev, [jobId]: data }));
+    }
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">
+Stripe to QuickBooks Reconciliation SaaS Codebase
+Backend
+backend/main.py
+"""
+Main FastAPI application setup and configuration.
+Includes CORS, database session management, and router registration.
+"""
+import os
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from . import config, models
+from .auth import router as auth_router
+from .integration import router as integration_router
+from .sync import router as sync_router
+
+# Database setup
+engine = create_engine(config.DATABASE_URL)
+SessionLocal = sessionmaker(bind=engine, autoflush=False)
+
+# Create database tables on startup (development use; in production, use migrations)
+models.Base.metadata.create_all(bind=engine)
+
+# Initialize FastAPI app
+app = FastAPI(title="Stripe-QBO Sync API")
+
+# Enable CORS for frontend domain
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[config.FRONTEND_URL, "http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Dependency to provide a DB session (for use with FastAPI Depends)
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# Include application routes
+app.include_router(auth_router)
+app.include_router(integration_router)
+app.include_router(sync_router)
+
+# Run app via Uvicorn if executed directly (for local testing)
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+backend/config.py
+"""
+Configuration settings for environment variables and API credentials.
+"""
+import os
+
+# Database connection URL
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/postgres")
+
+# Application secret (for JWT signing)
+SECRET_KEY = os.getenv("SECRET_KEY", "supersecretjwtkey")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 hours token validity
+
+# Stripe OAuth application credentials
+STRIPE_CLIENT_ID = os.getenv("STRIPE_CLIENT_ID")
+STRIPE_CLIENT_SECRET = os.getenv("STRIPE_CLIENT_SECRET")
+
+# QuickBooks OAuth application credentials
+QBO_CLIENT_ID = os.getenv("QUICKBOOKS_CLIENT_ID")
+QBO_CLIENT_SECRET = os.getenv("QUICKBOOKS_CLIENT_SECRET")
+
+# OAuth redirect URLs (should be registered in the Stripe/Intuit dev settings)
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+STRIPE_REDIRECT_URI = f"{BACKEND_URL}/integrations/stripe/callback"
+QBO_REDIRECT_URI = f"{BACKEND_URL}/integrations/quickbooks/callback"
+
+# Frontend URL (for redirecting after OAuth)
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
+
+backend/models.py
+"""
+SQLAlchemy ORM models defining database schema for users, organizations, integrations, sync jobs, and logs.
+"""
+from datetime import datetime
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
+from sqlalchemy.orm import declarative_base, relationship
+
+Base = declarative_base()
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), unique=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    users = relationship("User", back_populates="organization")
+    stripe_account = relationship("StripeAccount", uselist=False, back_populates="organization")
+    quickbooks_account = relationship("QuickBooksAccount", uselist=False, back_populates="organization")
+    settings = relationship("Setting", uselist=False, back_populates="organization")
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    email = Column(String(100), unique=True, index=True, nullable=False)
+    password_hash = Column(String(128), nullable=False)
+    role = Column(String(20), nullable=False, default="user")
+    org_id = Column(Integer, ForeignKey("organizations.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    organization = relationship("Organization", back_populates="users")
+
+class StripeAccount(Base):
+    __tablename__ = "stripe_accounts"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), unique=True)
+    stripe_account_id = Column(String(50), unique=True, nullable=False)  # Stripe account ID (acct_xxx)
+    access_token = Column(Text, nullable=False)       # Stripe API access token for the connected account
+    refresh_token = Column(Text, nullable=True)       # Stripe refresh token (if provided by OAuth)
+    last_sync_time = Column(DateTime, nullable=True)  # Timestamp of last successful sync for this account
+
+    organization = relationship("Organization", back_populates="stripe_account")
+
+class QuickBooksAccount(Base):
+    __tablename__ = "quickbooks_accounts"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), unique=True)
+    realm_id = Column(String(20), unique=True, nullable=False)  # QuickBooks Company ID
+    access_token = Column(Text, nullable=False)
+    refresh_token = Column(Text, nullable=False)
+    token_expiry = Column(DateTime, nullable=True)    # When the QBO access token expires
+
+    organization = relationship("Organization", back_populates="quickbooks_account")
+
+class SyncJob(Base):
+    __tablename__ = "sync_jobs"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"))
+    start_time = Column(DateTime, default=datetime.utcnow)
+    end_time = Column(DateTime, nullable=True)
+    status = Column(String(20), nullable=False, default="pending")  # e.g., 'pending', 'success', 'partial', 'failed'
+    summary = Column(Text, nullable=True)  # Summary text (e.g., "Processed X records, Y errors")
+
+    logs = relationship("SyncLog", back_populates="job")
+
+class SyncLog(Base):
+    __tablename__ = "sync_logs"
+    id = Column(Integer, primary_key=True)
+    sync_job_id = Column(Integer, ForeignKey("sync_jobs.id"))
+    stripe_id = Column(String(50), nullable=True)  # Stripe object ID (charge, refund, etc.)
+    qb_id = Column(String(50), nullable=True)      # QuickBooks object ID (Payment, Deposit, etc.)
+    txn_type = Column(String(20), nullable=True)   # 'charge', 'refund', 'deposit', etc.
+    status = Column(String(10), nullable=False)    # 'success' or 'failed'
+    message = Column(Text, nullable=True)          # Details or error message
+
+    job = relationship("SyncJob", back_populates="logs")
+
+class Setting(Base):
+    __tablename__ = "settings"
+    id = Column(Integer, primary_key=True)
+    org_id = Column(Integer, ForeignKey("organizations.id"), unique=True)
+    sync_mode = Column(String(20), nullable=False, default="transaction")  # 'transaction' or 'daily_summary'
+
+    organization = relationship("Organization", back_populates="settings")
+
+backend/auth.py
+"""
+User authentication and authorization (register, login, and retrieve current user).
+Implements JWT token generation and password hashing.
+"""
+from datetime import datetime, timedelta
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.orm import Session
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from pydantic import BaseModel
+
+from . import models, config
+from .main import get_db
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+# Password hashing configuration (using bcrypt)
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+# JWT token creation helper
+def create_access_token(data: dict, expires_delta: timedelta = None) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=config.ACCESS_TOKEN_EXPIRE_MINUTES))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, config.SECRET_KEY, algorithm=config.ALGORITHM)
+
+# OAuth2 password flow setup for FastAPI (for login)
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login")
+
+# Pydantic models for request bodies
+class UserRegisterRequest(BaseModel):
+    email: str
+    password: str
+    role: str = "user"
+
+class UserLoginRequest(BaseModel):
+    email: str
+    password: str
+
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> models.User:
+    """Validate JWT and retrieve the current user."""
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, config.SECRET_KEY, algorithms=[config.ALGORITHM])
+        user_id: str = payload.get("sub")
+        if user_id is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+    user = db.query(models.User).get(int(user_id))
+    if not user:
+        raise credentials_exception
+    return user
+
+@router.post("/register")
+def register_user(request: UserRegisterRequest, db: Session = Depends(get_db)):
+    # Check if email already in use
+    if db.query(models.User).filter(models.User.email == request.email).first():
+        raise HTTPException(status_code=400, detail="Email already registered")
+    # Create a new organization for this user (each user = one org in current design)
+    org = models.Organization(name=request.email)  # Using email as default org name (could be company name)
+    db.add(org)
+    db.flush()  # get org.id
+    # Ensure role is valid
+    role = request.role.lower()
+    if role not in ("user", "accountant", "agency"):
+        role = "user"
+    # Create user record
+    new_user = models.User(
+        email=request.email,
+        password_hash=hash_password(request.password),
+        role=role,
+        org_id=org.id
+    )
+    db.add(new_user)
+    db.commit()
+    return {"message": "User registered successfully"}
+
+@router.post("/login")
+def login_user(request: UserLoginRequest, db: Session = Depends(get_db)):
+    # Validate credentials
+    user = db.query(models.User).filter(models.User.email == request.email).first()
+    if not user or not verify_password(request.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    # Create JWT token with user ID and role
+    token_data = {"sub": str(user.id), "role": user.role}
+    access_token = create_access_token(token_data)
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {"id": user.id, "email": user.email, "role": user.role}
+    }
+
+@router.get("/me")
+def get_me(current_user: models.User = Depends(get_current_user)):
+    # Return current logged-in user's info
+    return {
+        "id": current_user.id,
+        "email": current_user.email,
+        "role": current_user.role,
+        "organization": current_user.organization.name
+    }
+
+backend/integration.py
+"""
+Routes for integrating with external APIs: Stripe and QuickBooks OAuth flows, status, and disconnect.
+Manages OAuth2 authorization redirects and token exchange.
+"""
+import secrets, hmac, hashlib, base64, requests
+from fastapi import APIRouter, Depends, HTTPException
+from starlette.responses import RedirectResponse
+from requests.auth import HTTPBasicAuth
+from sqlalchemy.orm import Session
+
+from . import models, config
+from .auth import get_current_user
+from .main import get_db
+
+router = APIRouter(prefix="/integrations", tags=["integrations"])
+
+# Initialize Stripe SDK and set API version
+import stripe
+stripe.api_version = "2020-08-27"
+
+def generate_signed_state(user_id: int) -> str:
+    """Generate a state parameter containing user_id and a nonce, signed with SECRET_KEY."""
+    nonce = secrets.token_hex(8)
+    raw = f"{user_id}:{nonce}"
+    sig = hmac.new(config.SECRET_KEY.encode(), raw.encode(), digestmod=hashlib.sha256).hexdigest()
+    return f"{user_id}:{nonce}:{sig}"
+
+def verify_signed_state(state: str) -> int:
+    """Verify and extract user_id from signed state parameter."""
+    try:
+        user_id_str, nonce, sig = state.split(":")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid state parameter")
+    expected_sig = hmac.new(config.SECRET_KEY.encode(), f"{user_id_str}:{nonce}".encode(), digestmod=hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        raise HTTPException(status_code=400, detail="Invalid state parameter")
+    return int(user_id_str)
+
+@router.get("/stripe/connect")
+def connect_stripe(current_user: models.User = Depends(get_current_user)):
+    # Generate a signed state token to protect against CSRF and encode user identity
+    state = generate_signed_state(current_user.id)
+    params = {
+        "response_type": "code",
+        "client_id": config.STRIPE_CLIENT_ID,
+        "scope": "read_write",
+        "state": state,
+        "redirect_uri": config.STRIPE_REDIRECT_URI
+    }
+    # Redirect user to Stripe's OAuth authorization URL
+    from urllib.parse import urlencode
+    url = f"https://connect.stripe.com/oauth/authorize?{urlencode(params)}"
+    return RedirectResponse(url)
+
+@router.get("/stripe/callback")
+def stripe_callback(code: str = None, state: str = None, error: str = None, db: Session = Depends(get_db)):
+    # Handle redirect from Stripe
+    if error or not code:
+        # User denied or an error occurred
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    # Verify state token and identify user
+    user_id = verify_signed_state(state or "")
+    user = db.query(models.User).get(user_id)
+    if not user:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    # Exchange authorization code for tokens (Stripe OAuth)【5†L69-L77:contentReference[oaicite:0]{index=0}_resp = requests.post("https://connect.stripe.com/oauth/token", data={
+        "client_secret": config.STRIPE_CLIENT_SECRET,
+        "code": code,
+        "grant_type": "authorization_code"
+    })
+    data = token_resp.json()
+    if data.get("error"):
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    stripe_account_id = data.get("stripe_user_id") or data.get("account_id")
+    access_token = data.get("access_token")
+    refresh_token = data.get("refresh_token")
+    if not stripe_account_id or not access_token:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=error")
+    # Store Stripe account tokens in DB (create or update)
+    acct = db.query(models.StripeAccount).filter_by(org_id=user.org_id).first()
+    if not acct:
+        acct = models.StripeAccount(org_id=user.org_id, stripe_account_id=stripe_account_id)
+    acct.stripe_account_id = stripe_account_id
+    acct.access_token = access_token
+    acct.refresh_token = refresh_token or ""
+    acct.last_sync_time = None  # reset sync timestamp on (re)connect
+    db.add(acct)
+    db.commit()
+    return RedirectResponse(f"{config.FRONTEND_URL}/integrations?stripe=success")
+
+@router.get("/quickbooks/connect")
+def connect_quickbooks(current_user: models.User = Depends(get_current_user)):
+    state = generate_signed_state(current_user.id)
+    scopes = "com.intuit.quickbooks.accounting"
+    params = {
+        "client_id": config.QBO_CLIENT_ID,
+        "response_type": "code",
+        "scope": scopes,
+        "redirect_uri": config.QBO_REDIRECT_URI,
+        "state": state
+    }
+    from urllib.parse import urlencode
+    url = f"https://appcenter.intuit.com/connect/oauth2?{urlencode(params)}"
+    return RedirectResponse(url)
+
+@router.get("/quickbooks/callback")
+def quickbooks_callback(code: str = None, state: str = None, realmId: str = None, error: str = None, db: Session = Depends(get_db)):
+    if error or not code or not realmId:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=error")
+    user_id = verify_signed_state(state or "")
+    user = db.query(models.User).get(user_id)
+    if not user:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=error")
+    # Exchange authorization code for tokens (QuickBooks OAuth)【9†L795-L8:contentReference[oaicite:1]{index=1}_resp = requests.post(
+        "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": config.QBO_REDIRECT_URI
+        },
+        auth=HTTPBasicAuth(config.QBO_CLIENT_ID, config.QBO_CLIENT_SECRET)
+    )
+    token_data = token_resp.json()
+    if "access_token" not in token_data:
+        return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=error")
+    access_token = token_data["access_token"]
+    refresh_token = token_data.get("refresh_token")
+    expires_in = token_data.get("expires_in", 3600)
+    token_expiry = datetime.utcnow() + timedelta(seconds=expires_in)
+    # Store QuickBooks tokens in DB (create or update)
+    acct = db.query(models.QuickBooksAccount).filter_by(org_id=user.org_id).first()
+    if not acct:
+        acct = models.QuickBooksAccount(org_id=user.org_id, realm_id=realmId)
+    acct.realm_id = realmId
+    acct.access_token = access_token
+    acct.refresh_token = refresh_token or acct.refresh_token
+    acct.token_expiry = token_expiry
+    db.add(acct)
+    db.commit()
+    return RedirectResponse(f"{config.FRONTEND_URL}/integrations?quickbooks=success")
+
+@router.get("/status")
+def integration_status(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    stripe_ok = bool(db.query(models.StripeAccount).filter_by(org_id=current_user.org_id).first())
+    qb_ok = bool(db.query(models.QuickBooksAccount).filter_by(org_id=current_user.org_id).first())
+    return {"stripe_connected": stripe_ok, "quickbooks_connected": qb_ok}
+
+@router.post("/disconnect/{service}")
+def disconnect_service(service: str, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    service = service.lower()
+    if service == "stripe":
+        acct = db.query(models.StripeAccount).filter_by(org_id=current_user.org_id).first()
+        if acct:
+            stripe_acct_id = acct.stripe_account_id
+            # Revoke Stripe token via API (optional: platform can also remove access)【32†L9-L17:contentReference[oaicite:2]{index=2}   try:
+                requests.post("https://connect.stripe.com/oauth/deauthorize", data={
+                    "client_id": config.STRIPE_CLIENT_ID,
+                    "client_secret": config.STRIPE_CLIENT_SECRET,
+                    "stripe_user_id": stripe_acct_id
+                })
+            except Exception:
+                pass
+            db.delete(acct)
+            db.commit()
+    elif service == "quickbooks":
+        acct = db.query(models.QuickBooksAccount).filter_by(org_id=current_user.org_id).first()
+        if acct:
+            # Intuit doesn't provide a direct API call for app disconnect in OAuth2 (user can revoke in their account)
+            db.delete(acct)
+            db.commit()
+    else:
+        raise HTTPException(status_code=400, detail="Unknown service")
+    return {"message": f"{service.capitalize()} disconnected"}
+
+backend/sync.py
+"""
+Synchronization logic: endpoints to run sync jobs, view logs, and retry failed items.
+Contains the core reconciliation between Stripe and QuickBooks.
+"""
+from datetime import datetime, timedelta
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+import requests
+
+from . import models, config
+from .auth import get_current_user
+from .main import get_db
+from .integration import stripe  # use configured Stripe SDK from integration.py
+
+router = APIRouter(prefix="/sync", tags=["sync"])
+
+# Helper: refresh Stripe access token using refresh_token
+def refresh_stripe_token(acct: models.StripeAccount) -> bool:
+    if not acct.refresh_token:
+        return False
+    resp = requests.post("https://connect.stripe.com/oauth/token", data={
+        "grant_type": "refresh_token",
+        "refresh_token": acct.refresh_token,
+        "client_secret": config.STRIPE_CLIENT_SECRET
+    })
+    data = resp.json()
+    if "access_token" in data:
+        acct.access_token = data["access_token"]
+        if "refresh_token" in data:
+            acct.refresh_token = data["refresh_token"]
+        return True
+    return False
+
+# Helper: refresh QuickBooks access token using refresh_token
+def refresh_qbo_token(acct: models.QuickBooksAccount) -> bool:
+    resp = requests.post(
+        "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer",
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        data={"grant_type": "refresh_token", "refresh_token": acct.refresh_token},
+        auth=requests.auth.HTTPBasicAuth(config.QBO_CLIENT_ID, config.QBO_CLIENT_SECRET)
+    )
+    data = resp.json()
+    if "access_token" in data:
+        acct.access_token = data["access_token"]
+        if "refresh_token" in data:
+            acct.refresh_token = data["refresh_token"]
+        # Update token_expiry if provided
+        expires_in = data.get("expires_in")
+        if expires_in:
+            acct.token_expiry = datetime.utcnow() + timedelta(seconds=expires_in)
+        return True
+    return False
+
+@router.post("/run")
+def run_sync(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    org_id = current_user.org_id
+    # Ensure both integrations are connected
+    stripe_acct = db.query(models.StripeAccount).filter_by(org_id=org_id).first()
+    qb_acct = db.query(models.QuickBooksAccount).filter_by(org_id=org_id).first()
+    if not stripe_acct or not qb_acct:
+        raise HTTPException(status_code=400, detail="Stripe and QuickBooks must be connected to sync.")
+    # Determine sync mode (transaction vs daily_summary)
+    setting = db.query(models.Setting).filter_by(org_id=org_id).first()
+    sync_mode = setting.sync_mode if setting else "transaction"
+    # Create a SyncJob record to track this sync run
+    sync_job = models.SyncJob(org_id=org_id, start_time=datetime.utcnow(), status="in_progress")
+    db.add(sync_job); db.commit(); db.refresh(sync_job)
+    job_id = sync_job.id
+
+    errors = 0
+    successes = 0
+    try:
+        # Refresh tokens to ensure we have valid API access
+        refresh_stripe_token(stripe_acct)
+        refresh_qbo_token(qb_acct)
+        db.commit()
+        # Set Stripe API key for this sync run
+        stripe.api_key = stripe_acct.access_token
+
+        if sync_mode == "transaction":
+            # ** Per-transaction sync mode **
+            last_sync = stripe_acct.last_sync_time
+            # Fetch recent Stripe charges
+            params = {"limit": 100}
+            if last_sync:
+                params["created"] = {"gt": int(last_sync.timestamp())}
+            charges = stripe.Charge.list(**params)
+            for charge in charges.auto_paging_iter():
+                charge_id = charge.id
+                # Skip if already synced successfully in any previous job
+                already_done = db.query(models.SyncLog).filter_by(stripe_id=charge_id, status="success").first()
+                if already_done:
+                    continue
+                # Identify QuickBooks Invoice to match
+                invoice_no = None
+                if charge.metadata and "invoice" in charge.metadata:
+                    invoice_no = charge.metadata["invoice"]
+                elif charge.description:
+                    invoice_no = charge.description
+                # If we have an invoice number, try to find matching QBO invoice
+                qb_invoice_id = None
+                customer_id = None
+                if invoice_no:
+                    query = f"select * from Invoice where DocNumber='{invoice_no}'"
+                    url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/query"
+                    headers = {
+                        "Authorization": f"Bearer {qb_acct.access_token}",
+                        "Accept": "application/json"
+                    }
+                    res = requests.get(url, headers=headers, params={"query": query})
+                    inv_resp = res.json()
+                    invoices = inv_resp.get("QueryResponse", {}).get("Invoice", [])
+                    if invoices:
+                        inv = invoices[0]
+                        qb_invoice_id = inv.get("Id")
+                        customer_id = inv.get("CustomerRef", {}).get("value")
+                        # If invoice exists but already fully paid, skip to avoid duplicate payment
+                        if inv.get("Balance", 0) == 0:
+                            log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, qb_id=qb_invoice_id,
+                                                  txn_type="charge", status="failed",
+                                                  message=f"Invoice {invoice_no} already paid in QuickBooks")
+                            db.add(log); db.commit()
+                            errors += 1
+                            continue
+                if not qb_invoice_id:
+                    # Could not find matching invoice
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, txn_type="charge", status="failed",
+                                          message=f"No matching invoice for Stripe charge {charge_id}")
+                    db.add(log); db.commit()
+                    errors += 1
+                    continue
+                # Create Payment in QuickBooks linking to the invoice【18†L825-L834】
+                amount_value = float(charge.amount)
+                if charge.currency.upper() not in {"JPY", "KRW"}:
+                    amount_value /= 100.0
+                payment_payload = {
+                    "CustomerRe:contentReference[oaicite:3]{index=3}customer_id},
+                    "TotalAmt": amount_value,
+                    "Line": [{
+                        "Amount": amount_value,
+                        "LinkedTxn": [{"TxnId": qb_invoice_id, "TxnType": "Invoice"}]
+                    }]
+                }
+                pay_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/payment?minorversion=65"
+                headers = {
+                    "Authorization": f"Bearer {qb_acct.access_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json"
+                }
+                pay_res = requests.post(pay_url, headers=headers, json=payment_payload)
+                if pay_res.status_code in (200, 201):
+                    payment = pay_res.json().get("Payment", {})
+                    qb_payment_id = payment.get("Id")
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, qb_id=qb_payment_id,
+                                          txn_type="charge", status="success",
+                                          message=f"Recorded payment for invoice {invoice_no}")
+                    db.add(log); successes += 1
+                else:
+                    err_msg = pay_res.text[:200]
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=charge_id, qb_id=None, txn_type="charge", status="failed",
+                                          message=f"Failed to record payment for charge {charge_id}: {err_msg}")
+                    db.add(log); errors += 1
+                db.commit()
+            # Process Stripe refunds
+            refunds = stripe.Refund.list(limit=100)
+            for refund in refunds.auto_paging_iter():
+                refund_id = refund.id
+                already_done = db.query(models.SyncLog).filter_by(stripe_id=refund_id, status="success").first()
+                if already_done:
+                    continue
+                charge_id = refund.charge
+                orig_payment_log = db.query(models.SyncLog).filter_by(stripe_id=charge_id, status="success").first()
+                if not orig_payment_log or not orig_payment_log.qb_id:
+                    # No corresponding QuickBooks payment to refund
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=refund_id, txn_type="refund", status="failed",
+                                          message=f"Refund {refund_id} for charge {charge_id} not synced (invoice/payment not found)")
+                    db.add(log); errors += 1; db.commit()
+                    continue
+                # In this implementation, we do not automatically create a RefundReceipt or CreditMemo.
+                # Log the refund for manual handling in QuickBooks.
+                log = models.SyncLog(sync_job_id=job_id, stripe_id=refund_id, txn_type="refund", status="failed",
+                                      message=f"Refund {refund_id} requires manual entry in QuickBooks")
+                db.add(log); errors += 1; db.commit()
+                # (Future enhancement: create a CreditMemo or record a refund in QuickBooks for the customer)
+        else:
+            # ** Daily summary sync mode **
+            last_sync = stripe_acct.last_sync_time
+            start_ts = int(last_sync.timestamp()) if last_sync else None
+            bt_params = {"limit": 1000}
+            if start_ts:
+                bt_params["created"] = {"gt": start_ts}
+            all_bts = stripe.BalanceTransaction.list(**bt_params)
+            # Tally totals by date
+            day_totals = {}
+            def add_total(day, key, amount):
+                day_totals.setdefault(day, {"gross": 0.0, "refunds": 0.0, "fees": 0.0})
+                day_totals[day][key] += amount
+            for bt in all_bts.auto_paging_iter():
+                day = datetime.fromtimestamp(bt.created).date()
+                if bt.type == "charge":
+                    add_total(day, "gross", bt.amount)
+                    add_total(day, "fees", bt.fee or 0)
+                elif bt.type == "refund":
+                    add_total(day, "refunds", abs(bt.amount))
+            # Create one Bank Deposit per day with net sales and fees
+            for day, totals in day_totals.items():
+                gross = totals["gross"]
+                refunds_total = totals["refunds"]
+                fees = totals["fees"]
+                net_sales = gross - refunds_total
+                if net_sales <= 0:
+                    # Net negative or zero sales (only refunds/fees) - not creating deposit
+                    if net_sales < 0:
+                        log = models.SyncLog(sync_job_id=job_id, stripe_id=f"DEPOSIT-{day}", txn_type="deposit",
+                                              status="failed",
+                                              message=f"Net negative on {day}: sales {gross/100.0:.2f}, refunds {refunds_total/100.0:.2f} (no deposit created)")
+                        db.add(log); errors += 1
+                    continue
+                net_sales_amount = net_sales / 100.0
+                fees_amount = fees / 100.0
+                deposit_payload = {
+                    "TxnDate": day.strftime("%Y-%m-%d"),
+                    "DepositToAccountRef": {"value": "BANK_ACCOUNT_ID"},  # FIXME: set correct bank account ID
+                    "Line": [
+                        {
+                            "Amount": net_sales_amount,
+                            "DepositLineDetail": {"AccountRef": {"value": "INCOME_ACCOUNT_ID"}}
+                        },
+                        {
+                            "Amount": -fees_amount,
+                            "DepositLineDetail": {"AccountRef": {"value": "EXPENSE_ACCOUNT_ID"}}
+                        }
+                    ]
+                }
+                dep_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/deposit?minorversion=65"
+                headers = {
+                    "Authorization": f"Bearer {qb_acct.access_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json"
+                }
+                dep_res = requests.post(dep_url, headers=headers, json=deposit_payload)
+                if dep_res.status_code in (200, 201):
+                    dep = dep_res.json().get("Deposit", {})
+                    dep_id = dep.get("Id") if dep else None
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=f"DEPOSIT-{day}", qb_id=dep_id,
+                                          txn_type="deposit", status="success",
+                                          message=f"Deposit for {day} created (Gross={gross/100.0:.2f}, Fees={fees_amount:.2f})")
+                    db.add(log); successes += 1
+                else:
+                    err_msg = dep_res.text[:100]
+                    log = models.SyncLog(sync_job_id=job_id, stripe_id=f"DEPOSIT-{day}", txn_type="deposit", status="failed",
+                                          message=f"Failed to create deposit for {day}: {err_msg}")
+                    db.add(log); errors += 1
+                db.commit()
+            if errors == 0:
+                stripe_acct.last_sync_time = datetime.utcnow()
+            db.commit()
+        # Update SyncJob status and summary
+        if errors == 0:
+            sync_job.status = "success"
+            stripe_acct.last_sync_time = datetime.utcnow()
+        elif errors > 0 and successes > 0:
+            sync_job.status = "partial"
+        else:
+            sync_job.status = "failed"
+        sync_job.end_time = datetime.utcnow()
+        sync_job.summary = f"Synced {successes} items with {errors} errors."
+        db.commit()
+    except Exception as e:
+        sync_job.status = "failed"
+        sync_job.end_time = datetime.utcnow()
+        sync_job.summary = f"Sync failed: {str(e)}"
+        db.commit()
+        raise
+    return {"job_id": job_id, "status": sync_job.status, "errors": errors, "successes": successes}
+
+@router.get("/jobs")
+def list_sync_jobs(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    jobs = db.query(models.SyncJob).filter_by(org_id=current_user.org_id).order_by(models.SyncJob.start_time.desc()).limit(10).all()
+    return [
+        {
+            "id": job.id,
+            "start_time": job.start_time.isoformat(),
+            "end_time": job.end_time.isoformat() if job.end_time else None,
+            "status": job.status,
+            "summary": job.summary
+        }
+        for job in jobs
+    ]
+
+@router.get("/jobs/{job_id}/logs")
+def get_job_logs(job_id: int, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    job = db.query(models.SyncJob).filter_by(id=job_id, org_id=current_user.org_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    log_entries = db.query(models.SyncLog).filter_by(sync_job_id=job_id).all()
+    return [
+        {
+            "id": log.id,
+            "stripe_id": log.stripe_id,
+            "qb_id": log.qb_id,
+            "type": log.txn_type,
+            "status": log.status,
+            "message": log.message
+        }
+        for log in log_entries
+    ]
+
+@router.post("/retry/{log_id}")
+def retry_sync_item(log_id: int, current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)):
+    log = db.query(models.SyncLog).join(models.SyncJob).filter(
+        models.SyncLog.id == log_id,
+        models.SyncJob.org_id == current_user.org_id
+    ).first()
+    if not log:
+        raise HTTPException(status_code=404, detail="Log entry not found")
+    # Determine type and perform retry
+    org_id = current_user.org_id
+    stripe_acct = db.query(models.StripeAccount).filter_by(org_id=org_id).first()
+    qb_acct = db.query(models.QuickBooksAccount).filter_by(org_id=org_id).first()
+    if not stripe_acct or not qb_acct:
+        raise HTTPException(status_code=400, detail="Integrations not configured")
+    # Refresh tokens
+    refresh_stripe_token(stripe_acct)
+    refresh_qbo_token(qb_acct)
+    db.commit()
+    stripe.api_key = stripe_acct.access_token
+    if log.txn_type == "charge" and log.stripe_id:
+        ch_id = log.stripe_id
+        ch = stripe.Charge.retrieve(ch_id)
+        invoice_no = None
+        if ch.metadata and "invoice" in ch.metadata:
+            invoice_no = ch.metadata["invoice"]
+        elif ch.description:
+            invoice_no = ch.description
+        if invoice_no:
+            query = f"select * from Invoice where DocNumber='{invoice_no}'"
+            url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/query"
+            headers = {
+                "Authorization": f"Bearer {qb_acct.access_token}",
+                "Accept": "application/json"
+            }
+            res = requests.get(url, headers=headers, params={"query": query})
+            inv_data = res.json().get("QueryResponse", {})
+            invoices = inv_data.get("Invoice", [])
+            if invoices:
+                qb_invoice = invoices[0]
+                invoice_id = qb_invoice.get("Id")
+                customer_id = qb_invoice.get("CustomerRef", {}).get("value")
+                if qb_invoice and float(qb_invoice.get("Balance", 0)) != 0:
+                    amount = ch.amount
+                    payment_amount = float(amount) / 100.0 if ch.currency.upper() not in {"JPY","KRW"} else float(amount)
+                    payment_payload = {
+                        "CustomerRef": {"value": customer_id},
+                        "TotalAmt": payment_amount,
+                        "Line": [{
+                            "Amount": payment_amount,
+                            "LinkedTxn": [{"TxnId": invoice_id, "TxnType": "Invoice"}]
+                        }]
+                    }
+                    pay_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/payment"
+                    headers = {
+                        "Authorization": f"Bearer {qb_acct.access_token}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json"
+                    }
+                    pay_res = requests.post(pay_url, json=payment_payload, headers=headers)
+                    if pay_res.status_code in (200, 201):
+                        pay_obj = pay_res.json().get("Payment")
+                        pay_id = pay_obj.get("Id") if pay_obj else None
+                        log.status = "success"
+                        log.qb_id = pay_id
+                        log.message = f"Retried: Payment applied to Invoice {invoice_no}"
+                        db.commit()
+                        return {"result": "success", "message": log.message}
+    elif log.txn_type == "deposit" and log.stripe_id and log.stripe_id.startswith("DEPOSIT-"):
+        try:
+            date_str = log.stripe_id.split("-", 1)[1]
+            day = datetime.fromisoformat(date_str).date()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid deposit identifier")
+        # Recompute that day's totals
+        start = datetime(day.year, day.month, day.day)
+        end = start + timedelta(days=1)
+        charges = stripe.BalanceTransaction.list(type="charge", created={"gte": int(start.timestamp()), "lt": int(end.timestamp())})
+        refunds = stripe.BalanceTransaction.list(type="refund", created={"gte": int(start.timestamp()), "lt": int(end.timestamp())})
+        gross = sum(bt.amount for bt in charges)
+        fee_total = sum((bt.fee or 0) for bt in charges)
+        refund_total = sum(-bt.amount for bt in refunds)
+        net_sales = gross - refund_total
+        if net_sales <= 0:
+            raise HTTPException(status_code=400, detail="Net sales for this day are negative or zero, cannot create deposit")
+        net_sales_amount = net_sales / 100.0
+        fees_amount = fee_total / 100.0
+        deposit_amount = net_sales_amount - fees_amount
+        deposit_payload = {
+            "TxnDate": day.strftime("%Y-%m-%d"),
+            "DepositToAccountRef": {"value": "BANK_ACCOUNT_ID"},
+            "Line": [
+                {"Amount": net_sales_amount, "DepositLineDetail": {"AccountRef": {"value": "INCOME_ACCOUNT_ID"}}},
+                {"Amount": -fees_amount, "DepositLineDetail": {"AccountRef": {"value": "FEE_EXPENSE_ACCOUNT_ID"}}}
+            ]
+        }
+        dep_url = f"https://quickbooks.api.intuit.com/v3/company/{qb_acct.realm_id}/deposit"
+        headers = {"Authorization": f"Bearer {qb_acct.access_token}", "Content-Type": "application/json"}
+        dep_res = requests.post(dep_url, json=deposit_payload, headers=headers)
+        if dep_res.status_code in (200, 201):
+            dep_obj = dep_res.json().get("Deposit")
+            dep_id = dep_obj.get("Id") if dep_obj else None
+            log.status = "success"
+            log.qb_id = dep_id
+            log.message = f"Retried: Deposit for {day} (${deposit_amount:.2f})"
+            db.commit()
+            return {"result": "success", "message": log.message}
+        else:
+            err = dep_res.text[:100]
+            log.status = "failed"
+            log.message = f"Retry deposit failed: {err}"
+            db.commit()
+            return {"result": "failed", "error": err}
+    db.commit()
+    return {"result": "failed", "message": "Retry not completed (manual intervention may be required)"}
+
+backend/requirements.txt
+fastapi
+uvicorn[standard]
+SQLAlchemy
+psycopg2-binary
+python-jose
+passlib[bcrypt]
+stripe
+requests
+
+Frontend
+frontend/package.json
+{
+  "name": "stripe-qbo-sync",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "axios": "^0.27.2",
+    "react": "^18.0.0",
+    "react-dom": "^18.0.0",
+    "react-router-dom": "^6.3.0",
+    "tailwindcss": "^3.0.0",
+    "autoprefixer": "^10.4.0",
+    "postcss": "^8.4.0"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build"
+  }
+}
+
+frontend/tailwind.config.js
+module.exports = {
+  content: ["./src/**/*.{js,jsx,ts,tsx}"],
+  theme: {
+    extend: {}
+  },
+  plugins: []
+}
+
+frontend/postcss.config.js
+module.exports = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {}
+  }
+}
+
+frontend/src/index.css
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  @apply bg-gray-50;
+}
+
+frontend/src/index.js
+import React from 'react';
+import ReactDOM from 'react-dom';
+import './index.css';
+import App from './App';
+import { AuthProvider } from './context/AuthContext';
+
+ReactDOM.render(
+  <React.StrictMode>
+    <AuthProvider>
+      <App />
+    </AuthProvider>
+  </React.StrictMode>,
+  document.getElementById('root')
+);
+
+frontend/src/context/AuthContext.js
+import React, { createContext, useContext, useState, useEffect } from 'react';
+
+const AuthContext = createContext();
+
+export const AuthProvider = ({ children }) => {
+  const [user, setUser] = useState(null);
+  const [token, setToken] = useState(null);
+
+  // On mount, load user and token from localStorage if available
+  useEffect(() => {
+    const storedToken = localStorage.getItem('token');
+    const storedUser = localStorage.getItem('user');
+    if (storedToken && storedUser) {
+      setToken(storedToken);
+      setUser(JSON.parse(storedUser));
+    }
+  }, []);
+
+  // Login function: call backend API and store token/user on success
+  const login = async (email, password) => {
+    try {
+      const res = await fetch('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      });
+      if (!res.ok) throw new Error('Invalid credentials');
+      const data = await res.json();
+      localStorage.setItem('token', data.access_token);
+      localStorage.setItem('user', JSON.stringify(data.user));
+      setToken(data.access_token);
+      setUser(data.user);
+      return true;
+    } catch (err) {
+      console.error('Login error:', err);
+      return false;
+    }
+  };
+
+  // Logout function: clear local storage and state
+  const logout = () => {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+    setToken(null);
+    setUser(null);
+  };
+
+  // Helper to include auth token in fetch requests
+  const authFetch = async (url, options = {}) => {
+    options.headers = {
+      ...options.headers,
+      Authorization: `Bearer ${token}`
+    };
+    return fetch(url, options);
+  };
+
+  return (
+    <AuthContext.Provider value={{ user, token, login, logout, authFetch }}>
+      {children}
+    </AuthContext.Provider>
+  );
+};
+
+export const useAuth = () => useContext(AuthContext);
+
+frontend/src/App.jsx
+import React from 'react';
+import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { useAuth } from './context/AuthContext';
+import NavBar from './components/NavBar';
+import Login from './pages/Login';
+import Register from './pages/Register';
+import Dashboard from './pages/Dashboard';
+import Integrations from './pages/Integrations';
+import Settings from './pages/Settings';
+import Logs from './pages/Logs';
+
+function App() {
+  const { user } = useAuth();
+  return (
+    <Router>
+      {user && <NavBar />}
+      <Routes>
+        <Route path="/login" element={user ? <Navigate to="/" /> : <Login />} />
+        <Route path="/register" element={user ? <Navigate to="/" /> : <Register />} />
+        <Route path="/" element={user ? <Dashboard /> : <Navigate to="/login" />} />
+        <Route path="/integrations" element={user ? <Integrations /> : <Navigate to="/login" />} />
+        <Route path="/settings" element={user ? <Settings /> : <Navigate to="/login" />} />
+        <Route path="/logs" element={user ? <Logs /> : <Navigate to="/login" />} />
+      </Routes>
+    </Router>
+  );
+}
+
+export default App;
+
+frontend/src/components/NavBar.jsx
+import React from 'react';
+import { Link } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
+
+const NavBar = () => {
+  const { user, logout } = useAuth();
+  if (!user) return null;
+  return (
+    <nav className="bg-gray-800 text-white p-4 flex justify-between">
+      <div>
+        <Link className="mr-4 hover:underline" to="/">Dashboard</Link>
+        <Link className="mr-4 hover:underline" to="/integrations">Integrations</Link>
+        <Link className="mr-4 hover:underline" to="/settings">Settings</Link>
+        <Link className="mr-4 hover:underline" to="/logs">Logs</Link>
+      </div>
+      <div>
+        <span className="mr-4">Hello, {user.email}</span>
+        <button onClick={logout} className="bg-red-500 px-3 py-1 rounded">Logout</button>
+      </div>
+    </nav>
+  );
+};
+
+export default NavBar;
+
+frontend/src/pages/Login.jsx
+import React, { useState } from 'react';
+import { useAuth } from '../context/AuthContext';
+import { useNavigate, Link } from 'react-router-dom';
+
+const Login = () => {
+  const { login } = useAuth();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const success = await login(email, password);
+    if (!success) {
+      setError('Invalid email or password');
+    } else {
+      navigate('/');
+    }
+  };
+
+  return (
+    <div className="max-w-sm mx-auto mt-20 p-6 bg-white shadow">
+      <h1 className="text-2xl font-bold mb-4">Login</h1>
+      {error && <div className="text-red-600 mb-2">{error}</div>}
+      <form onSubmit={handleSubmit}>
+        <div className="mb-3">
+          <label className="block mb-1 text-sm font-medium">Email</label>
+          <input 
+            type="email" value={email} onChange={e => setEmail(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <div className="mb-4">
+          <label className="block mb-1 text-sm font-medium">Password</label>
+          <input 
+            type="password" value={password} onChange={e => setPassword(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <button type="submit" className="w-full bg-blue-600 text-white py-2 rounded">Login</button>
+      </form>
+      <p className="mt-4 text-sm text-center">
+        No account? <Link className="text-blue-600 underline" to="/register">Sign up</Link>
+      </p>
+    </div>
+  );
+};
+
+export default Login;
+
+frontend/src/pages/Register.jsx
+import React, { useState } from 'react';
+import { useNavigate, Link } from 'react-router-dom';
+
+const Register = () => {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [role, setRole] = useState('user');
+  const [error, setError] = useState('');
+  const navigate = useNavigate();
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    try {
+      const res = await fetch('/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, role })
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.detail || 'Registration failed');
+      }
+      // On success, redirect to login
+      navigate('/login');
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  return (
+    <div className="max-w-sm mx-auto mt-20 p-6 bg-white shadow">
+      <h1 className="text-2xl font-bold mb-4">Register</h1>
+      {error && <div className="text-red-600 mb-2">{error}</div>}
+      <form onSubmit={handleSubmit}>
+        <div className="mb-3">
+          <label className="block mb-1 text-sm font-medium">Email</label>
+          <input 
+            type="email" value={email} onChange={e => setEmail(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <div className="mb-3">
+          <label className="block mb-1 text-sm font-medium">Password</label>
+          <input 
+            type="password" value={password} onChange={e => setPassword(e.target.value)}
+            className="w-full border px-3 py-2" required 
+          />
+        </div>
+        <div className="mb-4">
+          <label className="block mb-1 text-sm font-medium">Role</label>
+          <select value={role} onChange={e => setRole(e.target.value)} className="w-full border px-2 py-2">
+            <option value="user">Business (Standard User)</option>
+            <option value="accountant">Accountant</option>
+            <option value="agency">Agency</option>
+          </select>
+        </div>
+        <button type="submit" className="w-full bg-blue-600 text-white py-2 rounded">Sign Up</button>
+      </form>
+      <p className="mt-4 text-sm text-center">
+        Have an account? <Link className="text-blue-600 underline" to="/login">Login</Link>
+      </p>
+    </div>
+  );
+};
+
+export default Register;
+
+frontend/src/pages/Dashboard.jsx
+import React, { useState, useEffect } from 'react';
+import { useAuth } from '../context/AuthContext';
+import { useNavigate } from 'react-router-dom';
+
+const Dashboard = () => {
+  const { user, authFetch } = useAuth();
+  const [status, setStatus] = useState({ stripe_connected: false, quickbooks_connected: false });
+  const [message, setMessage] = useState('');
+  const [syncing, setSyncing] = useState(false);
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    // Fetch integration connection status
+    authFetch('/integrations/status')
+      .then(res => res.json())
+      .then(data => setStatus(data))
+      .catch(err => console.error("Status fetch error:", err));
+  }, [authFetch]);
+
+  const handleSyncNow = async () => {
+    setMessage('');
+    setSyncing(true);
+    try {
+      const res = await authFetch('/sync/run', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        setMessage(`Sync completed with status: ${data.status.toUpperCase()}`);
+        // Navigate to Logs page to view details
+        navigate('/logs');
+      } else {
+        setMessage(`Sync failed: ${data.detail || 'Unknown error'}`);
+      }
+    } catch (err) {
+      console.error("Sync error:", err);
+      setMessage('Sync request failed');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">Dashboard</h1>
+      <p className="mb-4">Welcome, <strong>{user?.email}</strong>!</p>
+      {!status.stripe_connected || !status.quickbooks_connected ? (
+        <div className="bg-yellow-100 text-yellow-800 p-4 mb-4 rounded">
+          <p>Please connect your Stripe and QuickBooks accounts on the <strong>Integrations</strong> page.</p>
+        </div>
+      ) : (
+        <button onClick={handleSyncNow} disabled={syncing} className="bg-green-600 text-white px-4 py-2 rounded">
+          {syncing ? 'Syncing…' : 'Sync Now'}
+        </button>
+      )}
+      {message && <div className="mt-4">{message}</div>}
+    </div>
+  );
+};
+
+export default Dashboard;
+
+frontend/src/pages/Integrations.jsx
+import React, { useEffect, useState } from 'react';
+import { useAuth } from '../context/AuthContext';
+
+const Integrations = () => {
+  const { authFetch } = useAuth();
+  const [status, setStatus] = useState({ stripe_connected: false, quickbooks_connected: false });
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    // Check URL params for OAuth results
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('stripe') === 'success') {
+      setMessage('Stripe account connected successfully.');
+    } else if (params.get('stripe') === 'error') {
+      setMessage('Stripe connection failed or was canceled.');
+    }
+    if (params.get('quickbooks') === 'success') {
+      setMessage('QuickBooks account connected successfully.');
+    } else if (params.get('quickbooks') === 'error') {
+      setMessage('QuickBooks connection failed or was canceled.');
+    }
+    // Load integration status
+    authFetch('/integrations/status')
+      .then(res => res.json())
+      .then(data => setStatus(data))
+      .catch(err => console.error("Failed to fetch integration status:", err));
+  }, [authFetch]);
+
+  const handleDisconnect = async (service) => {
+    await authFetch(`/integrations/disconnect/${service}`, { method: 'POST' });
+    const data = await authFetch('/integrations/status').then(res => res.json());
+    setStatus(data);
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">Integrations</h1>
+      {message && <div className="mb-4 p-3 bg-green-100 text-green-800 rounded">{message}</div>}
+      <div className="mb-6">
+        <h2 className="text-xl font-semibold mb-2">Stripe</h2>
+        {status.stripe_connected ? (
+          <div>
+            <p className="mb-2">Stripe is connected.</p>
+            <button onClick={() => handleDisconnect('stripe')} className="bg-red-500 text-white px-3 py-1 rounded">
+              Disconnect Stripe
+            </button>
+          </div>
+        ) : (
+          <div>
+            <p className="mb-2">Stripe is not connected.</p>
+            <a href="/integrations/stripe/connect" className="bg-blue-600 text-white px-4 py-2 rounded inline-block">
+              Connect to Stripe
+            </a>
+          </div>
+        )}
+      </div>
+      <div>
+        <h2 className="text-xl font-semibold mb-2">QuickBooks Online</h2>
+        {status.quickbooks_connected ? (
+          <div>
+            <p className="mb-2">QuickBooks is connected.</p>
+            <button onClick={() => handleDisconnect('quickbooks')} className="bg-red-500 text-white px-3 py-1 rounded">
+              Disconnect QuickBooks
+            </button>
+          </div>
+        ) : (
+          <div>
+            <p className="mb-2">QuickBooks is not connected.</p>
+            <a href="/integrations/quickbooks/connect" className="bg-blue-600 text-white px-4 py-2 rounded inline-block">
+              Connect to QuickBooks
+            </a>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default Integrations;
+
+frontend/src/pages/Settings.jsx
+import React, { useState, useEffect } from 'react';
+import { useAuth } from '../context/AuthContext';
+
+const Settings = () => {
+  const { authFetch } = useAuth();
+  const [syncMode, setSyncMode] = useState('transaction');
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    authFetch('/sync/config')
+      .then(res => res.json())
+      .then(data => setSyncMode(data.sync_mode))
+      .catch(err => console.error("Failed to load sync config:", err));
+  }, [authFetch]);
+
+  const handleSave = async () => {
+    try {
+      const res = await authFetch(`/sync/config?mode=${syncMode}`, { method: 'POST' });
+      if (res.ok) {
+        setMessage('Settings saved.');
+      }
+    } catch (err) {
+      console.error("Failed to save settings:", err);
+    }
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">Settings</h1>
+      <div className="mb-4">
+        <label className="block font-medium mb-1">Sync Mode:</label>
+        <select value={syncMode} onChange={e => setSyncMode(e.target.value)} className="border px-3 py-2">
+          <option value="transaction">Per Transaction (each charge individually)</option>
+          <option value="daily_summary">Daily Summary (group transactions by day)</option>
+        </select>
+      </div>
+      <button onClick={handleSave} className="bg-blue-600 text-white px-4 py-2 rounded">Save Settings</button>
+      {message && <div className="mt-2 text-green-600">{message}</div>}
+    </div>
+  );
+};
+
+export default Settings;
+
+frontend/src/pages/Logs.jsx
+import React, { useState, useEffect } from 'react';
+import { useAuth } from '../context/AuthContext';
+
+const Logs = () => {
+  const { authFetch } = useAuth();
+  const [jobs, setJobs] = useState([]);
+  const [logsByJob, setLogsByJob] = useState({});
+  const [expandedJob, setExpandedJob] = useState(null);
+
+  useEffect(() => {
+    authFetch('/sync/jobs')
+      .then(res => res.json())
+      .then(data => setJobs(data))
+      .catch(err => console.error("Failed to load sync jobs:", err));
+  }, [authFetch]);
+
+  const toggleJob = async (jobId) => {
+    if (expandedJob === jobId) {
+      setExpandedJob(null);
+      return;
+    }
+    setExpandedJob(jobId);
+    if (!logsByJob[jobId]) {
+      const res = await authFetch(`/sync/jobs/${jobId}/logs`);
+      const data = await res.json();
+      setLogsByJob(prev => ({ ...prev, [jobId]: data }));
+    }
+  };
+
+  const retryLog = async (jobId, logId) => {
+    const res = await authFetch(`/sync/retry/${logId}`, { method: 'POST' });
+    if (res.ok) {
+      // Refresh logs for that job
+      const data = await authFetch(`/sync/jobs/${jobId}/logs`).then(r => r.json());
+      setLogsByJob(prev => ({ ...prev, [jobId]: data }));
+    }
+  };
+
+  return (
+    <div className="p-6">
+      <h1 className="text-2xl font-bold mb-4">Sync Logs</h1>
+      {jobs.map(job => (
+        <div key={job.id} className="mb-4 border-b pb-2">
+          <div className="flex justify-between items-center">
+            <div>
+              <span className="font-medium">Job #{job.id}</span> – {job.status.toUpperCase()} – {job.summary}
+            </div>
+            <button onClick={() => toggleJob(job.id)} className="text-blue-600 underline">
+              {expandedJob === job.id ? 'Hide Details' : 'View Details'}
+            </button>
+          </div>
+          {expandedJob === job.id && logsByJob[job.id] && (
+            <div className="mt-2 ml-4">
+              {logsByJob[job.id].map(log => (
+                <div key={log.id} className="mb-1">
+                  <span>
+                    [{log.status.toUpperCase()}] {log.type} {log.stripe_id ? log.stripe_id : ''} – {log.message}
+                  </span>
+                  {log.status === 'failed' && log.type !== 'refund' && (
+                    <button onClick={() => retryLog(job.id, log.id)} className="ml-2 text-sm text-white bg-blue-500 px-2 py-1 rounded">
+                      Retry
+                    </button>
+                  )}
+                </div>
+              ))}
+              <p className="text-sm text-gray-600">* Note: Refund issues may require manual reconciliation.</p>
+            </div>
+          )}
+        </div>
+      ))}
+      {jobs.length === 0 && <p>No sync jobs yet.</p>}
+    </div>
+  );
+};
+
+export default Logs;
+
+Database Schema
+db/schema.sql
+-- Schema definition for PostgreSQL
+CREATE TABLE organizations (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(100) UNIQUE NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(100) UNIQUE NOT NULL,
+    password_hash VARCHAR(128) NOT NULL,
+    role VARCHAR(20) NOT NULL DEFAULT 'user',
+    org_id INTEGER NOT NULL REFERENCES organizations(id),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE stripe_accounts (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER UNIQUE REFERENCES organizations(id),
+    stripe_account_id VARCHAR(50) UNIQUE NOT NULL,
+    access_token TEXT NOT NULL,
+    refresh_token TEXT,
+    last_sync_time TIMESTAMP
+);
+
+CREATE TABLE quickbooks_accounts (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER UNIQUE REFERENCES organizations(id),
+    realm_id VARCHAR(20) UNIQUE NOT NULL,
+    access_token TEXT NOT NULL,
+    refresh_token TEXT NOT NULL,
+    token_expiry TIMESTAMP
+);
+
+CREATE TABLE sync_jobs (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER REFERENCES organizations(id),
+    start_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    end_time TIMESTAMP,
+    status VARCHAR(20) NOT NULL,
+    summary TEXT
+);
+
+CREATE TABLE sync_logs (
+    id SERIAL PRIMARY KEY,
+    sync_job_id INTEGER REFERENCES sync_jobs(id),
+    stripe_id VARCHAR(50),
+    qb_id VARCHAR(50),
+    txn_type VARCHAR(20),
+    status VARCHAR(10) NOT NULL,
+    message TEXT
+);
+
+CREATE TABLE settings (
+    id SERIAL PRIMARY KEY,
+    org_id INTEGER UNIQUE REFERENCES organizations(id),
+    sync_mode VARCHAR(20) NOT NULL DEFAULT 'transaction'
+);
+
+Configuration & Deployment
+backend/Dockerfile
+# Use an official Python runtime as a parent image
+FROM python:3.10-slim
+
+# Set working directory
+WORKDIR /app
+
+# Install Python dependencies
+COPY backend/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy application code
+COPY backend/ ./backend/
+COPY .env.example ./backend/.env  # (If needed: copy env or configure environment variables separately)
+
+# Expose port (FastAPI default)
+EXPOSE 8000
+
+# Start the app with Uvicorn
+CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+docker-compose.yml
+version: '3.9'
+services:
+  db:
+    image: postgres:13
+    restart: always
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  backend:
+    build: ./backend
+    restart: always
+    env_file: .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      - db
+
+  # (Optionally, you can add a frontend service or run via separate `npm start`)
+  # frontend:
+  #   build: ./frontend
+  #   command: npm start
+  #   environment:
+  #     - CHOKIDAR_USEPOLLING=true  # if needed for file changes in container
+  #   ports:
+  #     - "3000:3000"
+  #   depends_on:
+  #     - backend
+
+volumes:
+  postgres_data:
+
+.env.example
+# Backend configuration
+SECRET_KEY=your_jwt_secret_key_here
+DATABASE_URL=postgresql://postgres:postgres@db:5432/postgres
+
+# Stripe API OAuth credentials
+STRIPE_CLIENT_ID=your_stripe_client_id
+STRIPE_CLIENT_SECRET=your_stripe_secret_key
+
+# QuickBooks API OAuth credentials
+QUICKBOOKS_CLIENT_ID=your_quickbooks_client_id
+QUICKBOOKS_CLIENT_SECRET=your_quickbooks_client_secret
+
+# URLs for OAuth callbacks and frontend
+BACKEND_URL=http://localhost:8000
+FRONTEND_URL=http://localhost:3000
+
+Documentation
+README.md
+# Stripe to QuickBooks Reconciliation App (Developer Guide)
+
+**Overview:** This is a full-stack SaaS application that automates reconciliation of Stripe transactions into QuickBooks Online. It includes a FastAPI backend and a React + Tailwind frontend. The system fetches Stripe payments, fees, and refunds and creates corresponding entries in QuickBooks (payments on invoices or summarized deposits), streamlining accounting workflows.
+
+## Tech Stack
+- **Backend:** Python FastAPI (REST API server) with SQLAlchemy (PostgreSQL database). Integrates with Stripe and QuickBooks via OAuth2 and their APIs.
+- **Frontend:** React (Create React App) with React Router for SPA navigation, styled with Tailwind CSS.
+- **Authentication:** Custom email/password auth with JWT tokens (OAuth2 password flow in FastAPI). Role-based access control (user, accountant, agency roles).
+- **Integrations:** Stripe Connect OAuth for account access; QuickBooks OAuth2 for API access.
+- **Database:** PostgreSQL (easily switchable to any SQL DB supported by SQLAlchemy).
+
+## Setup Instructions
+
+### 1. Environment Variables
+Create a `.env` file in the project root (or use environment variables in your deployment) with the following variables:
+- **SECRET_KEY:** A secret key for signing JWT tokens (keep this safe; use a strong random string).
+- **DATABASE_URL:** Connection string for the Postgres database, e.g. `postgresql://postgres:postgres@localhost:5432/postgres`.
+- **STRIPE_CLIENT_ID / STRIPE_CLIENT_SECRET:** Credentials from your Stripe Connect application. You obtain these from the Stripe dashboard (Settings > Connect > OAuth).
+- **QUICKBOOKS_CLIENT_ID / QUICKBOOKS_CLIENT_SECRET:** OAuth 2.0 client credentials from your Intuit Developer app (create an app on developer.intuit.com, add accounting scopes, and get the client ID/secret).
+- **BACKEND_URL / FRONTEND_URL:** The base URLs where the backend API and frontend app are accessible. These are used for constructing OAuth redirect URIs and for CORS configuration.
+
+Ensure that you configure your Stripe and QuickBooks developer app settings to allow the redirect URIs:
+- *Stripe Redirect URI:* `BACKEND_URL/integrations/stripe/callback` (e.g., `http://localhost:8000/integrations/stripe/callback` for dev).
+- *QuickBooks Redirect URI:* `BACKEND_URL/integrations/quickbooks/callback`.
+
+These URIs must exactly match the ones registered in your Stripe/QuickBooks app settings.
+
+### 2. Running the Backend (FastAPI)
+#### Using Docker:
+- Build and start services with Docker Compose:
+  ```bash
+  docker-compose up --build
+
+This will launch the Postgres database and the FastAPI backend (listening on port 8000 by default). The backend will automatically create tables on startup (check logs for confirmation).
+Without Docker (local environment):
+
+
+Install Python 3.10+ and create a virtual environment.
+
+
+Install backend dependencies:
+pip install -r backend/requirements.txt
+
+
+
+Ensure Postgres is running and DATABASE_URL is set appropriately.
+
+
+Start the FastAPI server:
+uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+
+The API will be available at http://localhost:8000. Interactive docs at http://localhost:8000/docs.
+
+
+3. Running the Frontend (React)
+Using Docker:
+
+
+(If included in docker-compose) The React dev server can be started as a service. Or you can run it separately:
+cd frontend
+npm install
+npm start
+
+This starts the development server on http://localhost:3000.
+
+
+Without Docker:
+
+
+Ensure Node.js and npm are installed.
+
+
+From the frontend directory, install dependencies:
+npm install
+
+
+
+Start the development server:
+npm start
+
+
+
+The app will open at http://localhost:3000 (configured to proxy API calls to localhost:8000 in development).
+
+
+4. Connecting Stripe and QuickBooks (Development Setup)
+Before using the app, set up sandbox/test accounts:
+
+
+Stripe: Use your Stripe developer account. Create some test data (customers, payments) or use Stripe CLI to trigger test events.
+
+
+QuickBooks: Create a sandbox company on Intuit Developer (or use an existing QBO company in test mode). The client ID/secret for sandbox are the same as production keys from your Intuit app (just ensure the company you connect is a sandbox company if you want test data).
+
+
+Update your .env with the test Stripe/QuickBooks credentials and restart the backend if needed.
+
+
+Usage (Brief)
+
+
+Open the React app in your browser. Register a new user account.
+
+
+Go to Integrations page. Connect Stripe: you’ll be redirected to Stripe’s OAuth, then back. Connect QuickBooks similarly.
+
+
+In Settings, choose sync mode (transaction vs daily_summary).
+
+
+On Dashboard, click "Sync Now" to run a manual sync. The backend will fetch Stripe data and post to QuickBooks. Check Logs for detailed results of the sync.
+
+
+(See the USER_GUIDE.md for detailed usage instructions and troubleshooting.)
+Deployment
+Frontend Deployment (Vercel or Static Hosting)
+
+
+Build the React app for production:
+npm run build
+
+This will output a static build/ directory.
+
+
+You can deploy this to Vercel, Netlify, or any static file host (the app is a single-page React app).
+
+
+Environment: Set REACT_APP_API_URL in your frontend environment to your production API base URL (so that the frontend knows where to send API requests). Alternatively, adjust the proxy/fetch base in the code for production.
+
+
+Ensure that FRONTEND_URL in the backend .env is set to the deployed frontend’s URL (for correct OAuth redirect and CORS).
+
+
+Backend Deployment (Heroku, Fly.io, etc.)
+
+
+Heroku (using Docker): You can use the Dockerfile to deploy on Heroku:
+
+
+Set up a Heroku app and Heroku Postgres add-on (or configure DATABASE_URL to your own DB).
+
+
+Use heroku container:push web and heroku container:release web to deploy the backend container.
+
+
+Configure the Config Vars on Heroku for all the secrets (SECRET_KEY, STRIPE_CLIENT_ID, etc.). Make sure to include HOST and PORT if needed (with Uvicorn, 0.0.0.0 and 8000 are used by default from the Dockerfile).
+
+
+
+
+Fly.io: Launch with flyctl launch (or flyctl deploy). Fly will use the Dockerfile. Set secrets on Fly for the environment variables (use flyctl secrets set VAR=value).
+
+
+After deployment, update your Stripe/QuickBooks app settings:
+
+
+Add the production backend URL as allowed redirect URIs (e.g., https://<your-domain>/integrations/stripe/callback).
+
+
+Ensure the frontend uses the correct domain.
+
+
+
+
+Domain & HTTPS: Use HTTPS in production. Both Stripe and Intuit require the redirect URIs to be HTTPS (except for localhost during development). If deploying to a cloud service, configure SSL (Heroku and Fly provide automatic HTTPS on their domains).
+Project Structure
+
+
+backend/ – FastAPI app (Python modules as shown above).
+
+
+frontend/ – React app source.
+
+
+db/ – Example SQL schema or migration files (for reference, our schema.sql outlines the DB).
+
+
+docker-compose.yml – For local development orchestration.
+
+
+README.md – Developer setup (this guide).
+
+
+USER_GUIDE.md – End-user functional guide.
+
+
+Notes & Troubleshooting
+
+
+Stripe Webhooks: (Optional) This app does not use Stripe webhooks, it pulls data on demand. In future, a webhook integration could be added for real-time sync.
+
+
+QBO API Limits: The app batches by day to reduce calls. If syncing a very large volume on first run, watch out for QBO rate limits (approx 500 requests/minute). The code is written to handle moderate volumes (auto-paging through results). If needed, implement delay or batch processing in sync.py.
+
+
+Error Handling: Sync exceptions (like missing invoices or token expiration) are logged but do not crash the service. The user can resolve issues via the UI (e.g., Retry after fixing data, re-connect if token expired).
+
+
+Security: Ensure SECRET_KEY is long and random in production. The database contains OAuth tokens – protect your database. For extra security, you could encrypt tokens at rest or use an external secrets manager.
+
+
+Roles: The RBAC is basic. If you invite an accountant to use this app, their experience is same as a normal user (they can only see the organization they registered under). Agency support (multiple orgs under one login) would require additional development (not included in this initial version).
+
+
+Please refer to the User Guide for functional usage details and to understand how to operate the app once deployed.
+
+### USER_GUIDE.md
+```markdown
+# Stripe to QuickBooks Reconciliation – User Guide
+
+This guide explains how to use the application to sync Stripe transactions with QuickBooks Online.
+
+## Getting Started – Connecting Your Accounts
+
+1. **Sign Up:** Create an account on the app (provide email and paoose your role:
+   - **Business Owner (User):** Standard usage for syncing your own Stripe and QBO.
+   - **Accountant:** If you're managing a client's books (same access as user in current version).
+   - **Agency:** If managing multiple client companies (current version treats each login as one company; multi-company support might be added later).
+2. **Login:** Log in with the credentials you set. You will arrive at the Dashboard, which will initially prompt you to connect Stripe and QuickBooks.
+
+3. **Connect Stripe:** Navigate to the **Integrations** page. Click **"Connect to Stripe"**. You will be redirected to Stripe's OAuth page. Log in to Stripe (if not already) and authorize the app. After authorization, you’ll return to the app, and Stripe should show as "Connected".
+4. **Connect QuickBooks:** On the **Integrations** page, click **"Connect to QuickBooks"**. This redirects to Intuit's OAuth page. Log in with your QuickBooks Online credentials and authorize access to your company data. After approving, you'll return to the app and see QuickBooks as "Connected".
+
+*Note:* The app uses secure OAuth. Your credentials are not stored – only tokens. If a token expires, you may need to reconnect.
+
+## Configuring Sync Settings
+
+Go to the **Settings** page to configure how data syncs:
+- **Sync Mode:** Choose **"Per Transaction"** or **"Daily Summary"**.
+  - **Per Transaction:** Each Stripe charge is recorded individually. The app will attempt to find a matching QuickBooks **Invoice** for each charge (by invoice number in Stripe metadata/description). If found, it logs a **Payment** against that invoice. This mode is detailed – your QuickBooks will show individual payments for each Stripe transaction.
+  - **Daily Summary:** The app aggregates all Stripe transactions each day and creates one combined entry. It posts a **Bank Deposit** in QuickBooks for each day: the deposit will credit total sales and debit Stripe fees, netting to the payout amount. This mode reduces clutter – one entry per day instead of many.
+- You can change the mode anytime (before syncing). If unsure, try Daily Summary for simplicity, or Per Transaction if you need fine-grained records (e.g., for invoice-level reconciliation).
+
+These settings are saved automatically when you select and hit "Save Settings".
+
+## Running a S*Dashboard**, you can trigger a manual sync:
+- Click **"Sync Now"**. The app will fetch new Stripe transactions since the last sync and push them to QuickBooks.
+- While syncing, the button may indicate "Syncing…" – you can navigate away or wait for it to finish. It usually completes in seconds to a couple of minutes, depending on volume.
+- After completion, you'll see a result message on the Dashboard (e.g., "Sync completed with status: SUCCESS" or details if partial).
+
+**What the sync does:**
+
+- **Stripe Charges → QuickBooks Payments/Invoicing:** For each new Stripe charge:
+  - The app looks for an open invoice in QuickBooks with a matching **invoice number**. (It checks Stripe charge metadata `invoice` field or description for something that looks like an invoice number.)
+  - If found, it creates a **Payment** in QuickBooks, applying the full charge amount to that invoice (closing it if fully paid).
+  - If no matching invoice is found, that transaction is flagged as an exception (see **Handling Exceptions** below). The app will not create a new invoice to avoid duplicating records – you should create or correct the invoice in QuickBooks and then retry.
+- **Stripe Fees:** 
+  - In *Daily Summary* mode, fees are recorded as part of the daily deposit (as a negative line item, categorized as an expense).
+  - In *Per Transaction* mode, QuickBooks by default doesn't track Stripe fees on individual payments. The total fee amount is captured when the Stripe payout is recorded (either via daily deposit or manually). If you want to track each fee individually, you may continue with daily summary or manually enter fee expenses in QuickBooks.
+- **Stripe Refunds:** 
+  - The app fetches refunds and attempts to record them. QuickBooks API doesn't allow direct creation of a "Refund Receipt" easily in this context. Instead:
+    - If the original charge was synced (invoice and payment exist), the refund is logged as an **exception** prompting you to handle it.
+    - To handle a refund in QuickBooks: you can issue a **Credit Memo** for the customer and then a **Refund Receipt** or **Journal Entry** to reflect the money out. The app will list the refund so you know to do this manually.
+- youts:** 
+  - In daily summary mode, each payout day corresponds to a QuickBooks deposit (the net amount to your bank).
+  - In per-transaction mode, the individual payments go to Undeposited Funds (by default). You should then use QuickBooks’ **Bank Deposit** feature to group those payments into a deposit that matches the Stripe payout in your bank statement. (QuickBooks might also auto-suggest matching the payment group to the bank deposit via Banking feeds.)
+
+## Viewing Logs and Handling Exceptions
+
+After a sync, check the **Logs** page:
+- You'll see a list of sync runs (Jobs) with their status:
+  - **Success:** All transactions synced without issues.
+  - **Partial:** Some transactions synced, some had errors.
+  - **Failed:** Most likely tokens expired or no data synced.
+- Click "View Details" next to a job to expand its transaction log:
+  - Each entry in the log corresponds to a Stripe transaction or a summary deposit.
+  - **Success entries** show what was done (e.g., "Recorded payment for invoice #1001" or "Deposit for 2023-08-15 created").
+  - **Failed entries** (exceptions) are highlighted with the error reason.
+- Common exceptions and how to resolve:
+  - **"No matching invoice for Stripe charge X":** This means the app couldn't find an invoice in QuickBooks with the number/reference from Stripe. You should:
+    - Verify if the QuickBooks invoice exists and the number matches. Invoice numbers must match exactly (e.g., "1001" vs "INV-1001" are different).
+    - If the invoice exists but number didn’t match, you can update the Stripe charge’s metadata or QuickBooks invoice number to align.
+    - If the invoice didn’t exist, create it in QuickBooks (or decide to treat that Stripe sale as a sales receipt instead of an invoice).
+    - After fixing, return to the Logs, and click **Retry** next to that failed entry. The app will attempt to sync that transaction again.
+  - **"Invoice already paid in QuickBooks":** The invoice was already marked paid, so the app skipped creating a duplicate payment. No action needed (the payment is already recorded in QBO). If this happened unexpectedly, check if that transaction was perhaps synced in an earlier run or entered manually.
+  - **Refund exceptions (e.g., "Refund XYZ requires manual entry"):** This is a reminder that a Stripe refund occurred for a transaction that was previously recorded. To handle:
+    - Find the original sale in QuickBooks (invoice & payment or sales receipt).
+    - Create a **Credit Memo** for that customer for the refunded amount (using the same product/service or an "Adjustment" item).
+    - Then either apply that credit memo to an open invoice or issue a **Refund Receipt** (if you gave money back to the customer). Choose the bank account from which the refund was issued (likely your Stripe clearing or your checking account).
+    - Mark the exception as addressed (there’s no software toggle, but once handled, you can ignore the warning).
+    - Future improvement may automate credit memo creation when QuickBooks API allows it.
+  - **Net negative deposit (daily summary):** If an entire day had more refunds than sales, QuickBooks deposit cannot be created (deposit amount would be negative). The log will show an error for that date. You should:
+    - Manually record an expense or refund for that day in QuickBooks. For example, create a Journal Entry: debit the Stripe fees/refunds expense account, credit the bank or clearing account, for the net refund amount.
+    - This ensures QuickBooks reflects that Stripe withdrew money that day (instead of depositing).
+  - **Authentication errors:** If a sync fails because of authentication (e.g., tokens expired), you’ll see failures for every transaction. Go to **Integrations** page – likely one of the services shows "Not connected". Reconnect the service (Stripe or QBO), then re-run the sync.
+- The Logs page also notes each sync job’s overall summary (e.g., "Synced 5 items with 1 error"). Use this to verify everything is routinely syncing correctly.
+
+## Best Practices
+
+- **Maintain invoice numbering consistency:** When charging through Stripe for an invoice, include the QuickBooks invoice number in the Stripe charge’s metadata or description. The app relies on that to match payments.
+- **Regular sync schedule:** You can sync daily or weekly. Frequent syncing (daily) ensures smaller batches and easier reconciliation. If you forget to sync for a long period, the app will still catch up (it syncs everything since last sync).
+- **Use Daily Summary for high-volume sales:** If you have dozens of daily transactions and don’t need each one in QuickBooks, use daily summary. It keeps your books tidy and matches deposits exactly. You’ll still get one entry per day showing total sales and fees.
+- **Monitor and reconcile:** Even after syncing, reconcile your QuickBooks bank account with your actual bank statements. The Stripe deposits recorded by the app (or by your manual deposit grouping) should align with actual Stripe payouts. Investigate any discrepancy:
+  - Could be timing (Stripe payout that crossed midnight might appear on next day in bank).
+  - Or fees/refunds not handled on the same day (the daily summary mode assumes fees on the same day; Stripe may sometimes deduct fees on a separate day, though generally they deduct immediately per charge).
+- **Multi-currency considerations:** QuickBooks transactions are created in the currency of the Stripe transaction. QuickBooks will use its exchange rates for reporting home-currency totals. Ensure customers and accounts in QuickBooks are set up for multi-currency if needed. The app does not convert currencies – it sends them as-is.
+- **User roles (Accountant/Agency):** Currently, all users see only their own organization's data. If you are an accountant invited to use this app for a client, you will register normally and connect the client’s Stripe and QBO. There’s no special audit view yet; use the client’s login or a shared account if collaboration is needed. (Future updates may allow multi-user org access.)
+
+## Disconnecting & Data Removal
+
+- If you need to stop using the app or switch accounts, go to **Integrations** and click **Disconnect** for Stripe and/or QuickBooks. This revokes the app’s access tokens.
+- After disconnecting, the app will no longer sync data for that service until you reconnect. Your existing QuickBooks records remain (the app never deletes any QBO data, to protect your books).
+- You can delete your user account by contacting support (in this demo context, you might remove the user via the database). This will remove all stored tokens and logs for that user.
+
+---
+
+*By following this guide, you should be able to automate a large part of your Stripe→QuickBooks reconciliation process. Monitor the logs for any issues, and enjoy the time saved!*

@@ -1,0 +1,188 @@
+Complete Stripe–QuickBooks Reconciliation SaaS Implementation
+
+Below is a detailed design and code outline to implement the missing components. We follow best practices (e.g. using a Stripe “clearing” account as recommended by A2X/Synder)
+support.a2xaccounting.com
+, and align with the provided architecture. Code snippets illustrate key models and endpoints; explanations accompany each.
+
+Exception Dashboard (Backend)
+
+Create a new SyncException model and FastAPI router to track reconciliation issues. For example, an SQLAlchemy model might include fields like id, org_id, stripe_id, qb_id, error_type (one of UNMATCHED_INVOICE, DUPLICATE_PAYMENT, UNMAPPED_FEE, MISSING_PAYOUT), message, resolved (bool), and created_at. When a sync detects a problem (e.g. missing invoice), log an exception via a helper. For instance, a log_exception() function could do:
+
+exc = models.SyncException(
+    org_id=current_user.org_id, stripe_id=charge_id,
+    error_type="UNMATCHED_INVOICE",
+    message=f"No QBO invoice for reference {invoice_ref}"
+)
+db.add(exc); db.commit()
+
+
+This follows the pattern shown in the design docs. Then implement endpoints like:
+
+GET /exceptions – list all unresolved exceptions for the current organization (filtering by org_id)
+
+PATCH /exceptions/{id} – allow actions per exception. For example:
+
+Ignore: mark resolved=True without further action.
+
+Link to Invoice: accept a payload with a QuickBooks invoice ID; then call the QBO API to create a Payment tied to that invoice and the Stripe charge. Upon success, update the exception as resolved.
+
+Auto-resolve logic: The backend can attempt automated fixes before surfacing to the user. For example, if a charge’s metadata or description contains an invoice number, automatically search QBO via their API for that invoice. If found and unpaid, create the payment and clear the exception. Similarly, if a Stripe payout is missing, automatically create a QuickBooks deposit (transfer) moving the net amount from the Stripe clearing account to the checking account. These automated steps should be coded in the sync logic before or when logging an exception. If resolved, mark SyncException.resolved=True in the DB so it does not appear in the dashboard.
+
+All exception types should map to UI actions. For example, UNMATCHED_INVOICE might show a “Link” button to attach to an existing invoice (or “Ignore” if intentional). The backend routes should validate inputs (e.g. ensure a provided invoice ID belongs to the same QBO company) and return updated status. Throughout, ensure exceptions are tied to the user’s organization (multi-tenant) so each user sees only their own errors.
+
+User Authentication (JWT)
+
+Implement a standard FastAPI auth router with /register and /login endpoints, using JWT access tokens. On registration, hash the password (e.g. using Passlib’s bcrypt) and save the user with a default organization. For example:
+
+org = models.Organization(name=request.email)  # create org for user
+db.add(org); db.flush()
+user = models.User(
+    email=request.email,
+    password_hash=hash_password(request.password),
+    org_id=org.id
+)
+db.add(user); db.commit()
+
+
+This ensures each user belongs to an “Organization” for multi-tenancy. On login, verify the password, then create a JWT (using jwt.encode) containing the user ID in the sub field. FastAPI’s OAuth2PasswordBearer can then protect routes:
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
+    payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    user = db.query(User).get(int(payload.get("sub")))
+    if not user: raise HTTPException(401, "Invalid auth")
+    return user
+
+
+This matches the design example. All API routes (e.g. syncing, exceptions) should use Depends(get_current_user) so that only authenticated users can access them.
+
+Frontend Web UI (React + Tailwind)
+
+Build a single-page app (SPA) in React with React Router and Tailwind CSS. Key pages/components include:
+
+Login/Signup: Forms that POST to /auth/register and /auth/login. Store the JWT in local storage (or cookie) on success, and include it in an Authorization: Bearer header for future requests. Protect routes so unauthenticated users are redirected to login.
+
+Onboarding Wizard (Connect Accounts): A flow prompting users to “Connect Stripe” and “Connect QuickBooks”. For Stripe, calling GET /integrations/stripe/connect redirects to Stripe OAuth (see backend). Similarly for QuickBooks, call /integrations/quickbooks/connect. Upon return, show a success/failure message. The frontend should poll or GET /integrations/status to show a “Connected ✅” indicator when each account is linked.
+
+Reconciliation Summary Dashboard: After connecting, display sync status: e.g. “Last sync date”, number of transactions processed, and summary stats (total sales, total fees, total refunds). You can call a backend endpoint like GET /sync/jobs to fetch recent sync jobs and their status (success/fail) and summarize results. Show charts or counters (e.g. pie chart of matched vs unmatched invoices).
+
+Sync Logs Page: Use the existing SyncLog model (each sync record for charge, refund, payout with success/fail) to list detailed actions. An admin view can query GET /sync/logs for the current user’s org and display each entry (timestamp, Stripe ID, action, result). Failures should have the exception message.
+
+Exceptions Page: List each unresolved exception (from GET /exceptions). Use a table with columns: Type, Stripe ID, Stripe Amount, Description (message), and Actions. For each row, include buttons like “Match” (to manually link) and “Ignore”. When clicking “Match”, open a modal asking for the QBO invoice number or select from a dropdown fetched via QBO’s API (GET /quickbooks/search-invoice?name=...). Submitting this calls the backend resolve endpoint. After handling, refresh the table row or remove it.
+
+All API calls must include the JWT in headers. Handle token expiry by redirecting to login if a 401 occurs. Use a global context or Redux store to keep auth state. Tailwind can style forms, tables, and layouts for a clean UX.
+
+Audit Logging
+
+Every significant action should be recorded. Use the existing SyncLog and SyncJob tables for sync operations (as in the codebase). Additionally, add an AuditLog model to record high-level actions, e.g.:
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"))
+    action = Column(String)       # e.g. "Connected Stripe Account", "Invoice Matched"
+    timestamp = Column(DateTime, default=datetime.utcnow)
+    details = Column(Text)        # optional JSON or text details
+    user = relationship("User")
+
+
+Whenever the backend performs a key step (e.g. user logged in, synced data, resolved an exception, connected/disconnected an account), insert a corresponding AuditLog entry. For example:
+
+db.add(AuditLog(user_id=current_user.id, action="SyncStarted", details=f"Sync {job.id} initiated."))
+
+
+The UI can include an Admin Audit Log page (or section of the dashboard) that fetches GET /audit-logs (filter by user_id or org_id) and displays a timeline of actions with timestamps. This provides traceability. The design docs note that all sync ops and exceptions should have an “audit trail” in the database. By logging the action and timestamp here, accountants can review exactly what the system did (or what the user did), enhancing transparency.
+
+Multi-Tenant Support
+
+The database is designed for multi-organizations. Each user belongs to one Organization (e.g. company or client), and all connected Stripe/QBO accounts, sync jobs, logs, and exceptions include the org_id foreign key. For example, the Organization model has:
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, unique=True)
+    users = relationship("User", back_populates="organization")
+    stripe_account = relationship("StripeAccount", uselist=False)
+    quickbooks_account = relationship("QuickBooksAccount", uselist=False)
+
+
+When a user registers, a new Organization is auto-created for them. To support future multi-client separation, ensure every query is scoped to org_id=current_user.org_id. This isolation (each tenant’s data is filtered by org) prevents users from seeing each other’s data. All new models (e.g. SyncException, AuditLog) should include org_id or user_id to implement this boundary. In code, using Depends(get_current_user) ensures we always know the requesting user’s org. This scaffolding aligns with best practices and the existing code’s pattern.
+
+Frontend–Backend Integration
+
+Use secure HTTP endpoints for all operations. The React frontend should call the FastAPI backend over HTTPS (or localhost in dev). Include the JWT in an Authorization: Bearer <token> header for protected routes (auth middleware will validate it). Handle token expiration by catching 401 responses and redirecting to login. For refresh tokens, you can either re-login or extend the session, but a simple approach is 24-hour token expiry (as configured in back-end) and forcing re-login after that.
+
+For session management, store the JWT in memory or a cookie; never store sensitive data client-side. Use Axios interceptors (or similar) to attach the token. For example:
+
+axios.interceptors.request.use(config => {
+  const token = localStorage.getItem("jwt");
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+
+All frontend API calls (sync, exceptions, logs, etc.) should use these secure headers and check for errors. The back-end CORS is already open (configured in the FastAPI app), allowing our React dev server to connect.
+
+Deployment (Docker & Compose)
+
+Containerize both services and use Docker Compose for easy setup. Example structure:
+
+Backend Dockerfile: Based on python:3.11-slim. Copy the FastAPI code, requirements.txt, install dependencies, then run uvicorn on port 8000.
+
+Frontend Dockerfile: Based on node:16-alpine. Copy React app, run npm install && npm run build, then serve via a lightweight server (e.g. serve or http-server) on port 3000.
+
+docker-compose.yml:
+
+version: '3.8'
+services:
+  db:
+    image: postgres:15
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+  backend:
+    build: ./backend
+    depends_on: [db]
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@db:5432/postgres
+      - SECRET_KEY=${SECRET_KEY}
+      - STRIPE_CLIENT_ID=${STRIPE_CLIENT_ID}
+      - STRIPE_CLIENT_SECRET=${STRIPE_CLIENT_SECRET}
+      - QUICKBOOKS_CLIENT_ID=${QUICKBOOKS_CLIENT_ID}
+      - QUICKBOOKS_CLIENT_SECRET=${QUICKBOOKS_CLIENT_SECRET}
+      - BACKEND_URL=${BACKEND_URL}
+    ports:
+      - "8000:8000"
+  frontend:
+    build: ./frontend
+    depends_on: [backend]
+    environment:
+      - REACT_APP_BACKEND_URL=${BACKEND_URL}
+    ports:
+      - "3000:3000"
+volumes:
+  postgres_data:
+
+
+.env.example: Provide a template with all needed variables (as shown in the docs). For example:
+
+SECRET_KEY=supersecretjwtkey
+DATABASE_URL=postgresql://postgres:postgres@db:5432/postgres
+STRIPE_CLIENT_ID=your_stripe_client_id
+STRIPE_CLIENT_SECRET=your_stripe_secret
+QUICKBOOKS_CLIENT_ID=your_quickbooks_id
+QUICKBOOKS_CLIENT_SECRET=your_quickbooks_secret
+BACKEND_URL=http://localhost:8000
+FRONTEND_URL=http://localhost:3000
+
+
+(Configure OAuth redirect URIs in Stripe/Intuit developer settings to match these URLs.)
+
+Documentation: Include a README with setup steps mirroring the above. Outline how to run docker-compose up, initialize the DB (e.g. via Alembic or SQLAlchemy create_all), and configure webhooks if desired.
+
+By completing these components with proper security, logging, and UX, the SaaS tool will provide a robust Stripe→QuickBooks reconciliation solution. This design follows the provided implementation outline and industry best practices (e.g. using a Stripe clearing account)
+support.a2xaccounting.com
+, making it production-ready.
+
+Sources: Implementation concepts are based on the provided design PDFs and best-practice guides
